@@ -67,6 +67,25 @@ SQLite database, evidence clips, ring-buffer audio, models, `live.json`,
 and your local config. If you prefer repo-local data, point the paths in
 config at `./data/` — it's gitignored.
 
+### Microphone calibration file
+
+The EMM-6 ships with a per-serial frequency-response file (header
+`*1000Hz <sensitivity>`, then `freq<TAB>deviation_dB` lines). Put it at
+`~/.knm/mic-cal/<serial>.txt` and reference it in config:
+
+```yaml
+mic_cal:
+  file: ~/.knm/mic-cal/28275.txt
+```
+
+The logger builds a linear-phase inverse FIR from it and applies it to
+all metrics (broadband and octave bands). It is anchored to exactly 0 dB
+at 1 kHz, so the 94 dB acoustic-calibrator offset remains valid. The
+file is **deliberately not committed** — it describes one physical mic;
+a copy can live in the repo's gitignored `data/mic-cal/` for backup.
+If the configured file is missing the logger warns and runs
+uncompensated (recorded in the audit log either way).
+
 ### Hardware setup
 
 - Scarlett: 48 V phantom ON, "Air" off, 48 kHz in Audio MIDI Setup.

@@ -41,8 +41,26 @@ class Engine:
         self.session_id = session_id
         self.cal_offset_db = cal_offset_db
         self.bands_enabled = cfg.get("bands", {}).get("enabled", True)
+        mic_filter = None
+        mic_cal_file = (cfg.get("mic_cal") or {}).get("file")
+        if mic_cal_file:
+            from .miccal import MicCompensator
+
+            p = Path(str(mic_cal_file)).expanduser()
+            if p.exists():
+                mic_filter = MicCompensator(p, fs)
+                store.log_event("mic_cal_loaded", {
+                    "file": str(p),
+                    "sensitivity_dbv_pa": mic_filter.sensitivity_dbv_pa,
+                    "points": len(mic_filter.freqs),
+                })
+            else:
+                log.warning("mic_cal file %s not found — running "
+                            "uncompensated", p)
+                store.log_event("mic_cal_missing", str(p))
         self.processor = dsp.MetricsProcessor(
-            fs, cal_offset_db, octave_bands=self.bands_enabled)
+            fs, cal_offset_db, octave_bands=self.bands_enabled,
+            mic_filter=mic_filter)
         self.accumulator = aggregate.IntervalAccumulator(
             session_id, cal_offset_db
         )

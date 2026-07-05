@@ -12,6 +12,14 @@ device: "Scarlett Solo USB" # input device name substring; `knm devices` to list
 # Calibration policy
 calibration_max_age_hours: 168   # warn if calibration older than 7 days
 
+# Per-unit microphone frequency-response calibration (EMM-6 cal file,
+# format "*1000Hz <sens>" header then "freq<TAB>deviation_dB" lines).
+# Keep the file OUT of git — it is specific to your mic's serial number.
+# Suggested location: ~/.knm/mic-cal/<serial>.txt (repo-local data/ is
+# gitignored too). Set to null to disable compensation.
+mic_cal:
+  file: ~/.knm/mic-cal/28275.txt
+
 # Live status file (written by the logger every second; read by the dashboard)
 live_file: ~/.knm/live.json
 

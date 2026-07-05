@@ -347,13 +347,16 @@ class MetricsProcessor:
     whole second of samples (sample-clock seconds, not wall-clock)."""
 
     def __init__(self, fs: int, cal_offset_db: float = 0.0,
-                 octave_bands: bool = False):
+                 octave_bands: bool = False, mic_filter=None):
         self.fs = fs
         self.cal = cal_offset_db
         self.a_filter = SosFilter(a_weighting_sos(fs))
         self.c_filter = SosFilter(c_weighting_sos(fs))
         self.fast = ExponentialAverager(FAST_TAU, fs)
         self.bank = OctaveBank(fs) if octave_bands else None
+        # optional per-unit mic frequency-response compensation
+        # (object with .process(block) -> block, e.g. miccal.MicCompensator)
+        self.mic_filter = mic_filter
         self._laf_stride = max(1, fs // LAF_SAMPLE_HZ)
         self._laf_phase = 0  # keeps histogram sampling uniform across blocks
         self._reset_second()
@@ -389,7 +392,10 @@ class MetricsProcessor:
 
     def process(self, block: np.ndarray) -> list[SecondMetrics]:
         """Feed a block of mono float samples; returns completed seconds."""
-        x = np.concatenate([self._carry, np.asarray(block, dtype=np.float64)])
+        block = np.asarray(block, dtype=np.float64)
+        if self.mic_filter is not None:
+            block = self.mic_filter.process(block)
+        x = np.concatenate([self._carry, block])
         out: list[SecondMetrics] = []
         pos = 0
         while len(x) - pos + self._n >= self.fs:
