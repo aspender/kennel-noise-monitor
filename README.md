@@ -1,0 +1,191 @@
+# Kennel Noise Monitor
+
+Long-term acoustic logger for gathering evidence of noise from a nearby
+dog boarding kennels, designed around the ANC ProPG *"Guidance for the
+Assessment and Management of Noise from Dog Kennels"* methodology and the
+evidence needs of UK statutory nuisance investigations (EPA 1990 s.79).
+
+It runs unattended on a Mac mini with a calibrated measurement microphone
+(Dayton EMM-6 via a Focusrite Scarlett Solo), logging ProPG-comparable
+metrics continuously for weeks, detecting bark events with hashed audio
+clips as evidence, and serving a local web dashboard.
+
+**Honesty note:** this chain is not an IEC 61672 Class 1 instrument. Its
+purpose is indicative, well-documented, internally consistent evidence —
+enough to demonstrate a pattern and trigger formal action (EHO visits with
+Class 1 kit, licensing review, planning enforcement), not to replace a
+consultant's compliant assessment. Every export should say so.
+
+## Features
+
+- **Metrics** — per-second LAeq / LAFmax / LAFmin / LCpeak; clock-aligned
+  15-minute intervals with LAeq, LAFmax, LA90/LA50/LA10 (from a 125 Hz LAF
+  histogram); per-second octave-band Leq 63 Hz–8 kHz. A/C weightings are
+  designed from the IEC 61672-1 pole/zero definitions and unit-tested
+  against the standard's nominal values.
+- **Calibration workflow** — guided 94 dB @ 1 kHz calibrator procedure,
+  offset history, drift warnings (>0.5 dB), calibration age warnings.
+- **Bark events** — rolling-background trigger (live LA90 proxy that
+  barking cannot inflate), optional bark-band spectral gate, per-event
+  LAFmax/LAeq/duration/background and bark-band ratio, merged bouts.
+- **Audio evidence** — SHA-256-hashed FLAC clips with pre/post-roll per
+  event; rolling raw-audio ring buffer (default 48 h) with retrospective
+  clip extraction; privacy redaction; retention pruning.
+- **Context** — Open-Meteo weather polling with automatic wind/rain
+  exclusion flags; timestamped diary entries (retrospective allowed, entry
+  time preserved); free-form event tags.
+- **Dashboard** — live meter, day timeline with events overlaid, 28-day
+  hour×date barking heat-map, event review with in-browser playback,
+  tagging, redaction, diary; plus a minimal dark mobile page (`/m`) with
+  one-tap preset notes for bedside use.
+- **Classification** — offline YAMNet scoring of event clips
+  (`knm classify`), bark auto-tagging above a configurable threshold.
+- **Robustness** — auto-restart with gap logging on device loss, crash
+  recovery (`rebuild-intervals`), WAL SQLite safe for concurrent
+  logger/dashboard use, launchd template for run-at-boot.
+
+## Install (Mac mini)
+
+```bash
+git clone <this repo> && cd kennel-noise-monitor
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .                    # installs the `knm` command
+# optional extras:
+pip install -e ".[dev]"             # pytest
+pip install -e ".[classify]"        # tflite runtime for knm classify
+
+mkdir -p ~/.knm && cp config.example.yaml ~/.knm/config.yaml
+knm devices                         # find the Scarlett, set it in config
+```
+
+macOS will prompt for microphone permission on first capture — grant it
+(System Settings → Privacy & Security → Microphone). Prevent sleep
+(System Settings → Energy, or run `caffeinate -s`).
+
+All runtime data lives outside the repo in `~/.knm/` by default: the
+SQLite database, evidence clips, ring-buffer audio, models, `live.json`,
+and your local config. If you prefer repo-local data, point the paths in
+config at `./data/` — it's gitignored.
+
+### Hardware setup
+
+- Scarlett: 48 V phantom ON, "Air" off, 48 kHz in Audio MIDI Setup.
+- Set gain so loud nearby barks keep ≥10 dB headroom (watch LCpeak),
+  **mark the knob and never move it after calibrating** — any change
+  invalidates the calibration offset.
+- Calibrator: snug fit on the EMM-6 (O-ring/PTFE tape if loose); 94 dB
+  setting for calibration, 114 dB occasionally to confirm linearity.
+- Outdoors: foam + furry windshield minimum; the EMM-6 is not
+  weatherproof — shelter it or accept fair-weather deployments (wet/windy
+  intervals are auto-flagged excluded regardless).
+
+## Workflow
+
+```bash
+knm session start --position garden-boundary \
+    --description "bottom of garden, line of sight to kennels" \
+    --height 1.4 --protection "foam + furry windshield" \
+    --gain-note "Scarlett gain at mark"
+
+knm calibrate --ref 94 --serial <calibrator serial>   # before AND after
+knm run                                               # Ctrl-C to stop
+
+knm status                    # from another terminal
+knm dashboard                 # http://127.0.0.1:8321
+knm dashboard --host 0.0.0.0  # LAN (no auth — trusted networks only)
+                              # mobile quick-note page at /m
+
+knm session end
+knm export --what intervals --out intervals.csv       # also: seconds,
+                              # events, tags, weather, diary, gaps, ...
+```
+
+After a crash or power cut: `knm rebuild-intervals` (reconstructs missing
+15-min rows from 1-s data, flagged `rebuilt=1`).
+
+More commands: `knm events`, `knm diary add|list`, `knm clip --from --to`
+(extract from ring buffer, hashed), `knm redact --event N`, `knm prune`,
+`knm weather now|backfill`, `knm classify`. All support `--help`.
+
+### Test without hardware
+
+```bash
+knm session start --position test
+knm run --source synthetic --duration 60 --allow-uncalibrated
+pytest tests/            # or: python tests/run_tests.py (no pytest needed)
+```
+
+### Run at boot
+
+Edit `launchd/com.kennelnoise.logger.plist` (set `WorkingDirectory` and
+the venv python path), then:
+
+```bash
+cp launchd/com.kennelnoise.logger.plist ~/Library/LaunchAgents/
+launchctl load ~/Library/LaunchAgents/com.kennelnoise.logger.plist
+```
+
+## Bark classification
+
+`knm classify` scores each event clip with YAMNet (AudioSet) and writes a
+0–1 `bark_score`; `--auto-tag` tags events ≥ threshold as `bark`. One-off
+model download:
+
+```bash
+mkdir -p ~/.knm/models
+curl -L -o ~/.knm/models/yamnet.tflite \
+  "https://storage.googleapis.com/tfhub-lite-models/google/lite-model/yamnet/classification/tflite/1.tflite"
+curl -L -o ~/.knm/models/yamnet_class_map.csv \
+  "https://raw.githubusercontent.com/tensorflow/models/master/research/audioset/yamnet/yamnet_class_map.csv"
+```
+
+Classification is offline, never in the capture path.
+
+**Tuning workflow:** hand-tag a few dozen real events in the dashboard
+(bark / person / vehicle / …), run `knm classify`, then compare
+`bark_score` and `bark_band_ratio` against your tags (`knm export`).
+Set `classifier.threshold` accordingly, and only then consider enabling
+the detector's spectral gate (`events.band_gate_enabled`, with
+`min_bark_band_ratio` just below what real barks show).
+
+## Configuration
+
+Copy `config.example.yaml` to `~/.knm/config.yaml` and edit; every
+section is commented. Detection defaults (background +10 dB trigger,
+40 dB SPL absolute floor) are starting points to review after the first
+calibrated deployment. Note the absolute floor is calibrated dB SPL — an
+uncalibrated run detects nothing unless you lower it.
+
+## Data model (SQLite, `~/.knm/knm.sqlite`)
+
+`seconds` (1-s metrics) · `second_bands` (octave Leq) · `intervals`
+(15-min aggregates, ProPG-comparable) · `events` (+ `bark_band_ratio`,
+`bark_score`, clip path/hash, redaction) · `tags` / `event_tags` ·
+`sessions` · `calibrations` (offset + drift history) · `gaps` · `weather`
+(with exclusion flags) · `diary` · `events_log` (audit trail).
+
+Intervals align to Europe/London quarter-hours; timestamps are stored UTC.
+Assessment periods follow ProPG: day 07:00–19:00, evening 19:00–23:00,
+night 23:00–07:00.
+
+**Storage**: the ring buffer dominates (~8–17 GB per 48 h FLAC); metrics
+and clips are small. Size `ring.retention_hours` to your disk.
+
+## Repository layout
+
+```
+knm/            package: dsp, capture, engine, events, ring, weather,
+                storage, aggregate, calibration, classify, dashboard, cli
+knm/static/     dashboard UI (index.html) and mobile quick-note page
+tests/          test suite (pytest, or run_tests.py without pytest)
+launchd/        run-at-boot template
+config.example.yaml
+```
+
+## Roadmap
+
+Remaining from the requirements spec: DVL assessment worksheet (ProPG
+Method 1 with character penalties), evidence report generator (PDF), and
+Phase 5 hardening (30-day soak, Class 1 side-by-side validation). See
+`kennel-noise-monitor-requirements.md` (kept alongside this repo) for the
+full specification and the ProPG criteria the outputs map to.

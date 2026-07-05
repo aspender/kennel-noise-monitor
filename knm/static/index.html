@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kennel Noise Monitor</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root { --bg:#12151a; --card:#1b2028; --ink:#e6e9ee; --dim:#8b94a3;
+          --accent:#4fa3ff; --warn:#ffb454; --bad:#ff6b6b; --ok:#5fd38a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif;
+         background:var(--bg); color:var(--ink); padding:16px; }
+  h1 { font-size:18px; margin:0 0 12px; }
+  h2 { font-size:14px; margin:0 0 10px; color:var(--dim);
+       text-transform:uppercase; letter-spacing:.06em; }
+  .grid { display:grid; gap:14px;
+          grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); }
+  .card { background:var(--card); border-radius:10px; padding:14px; }
+  .wide { grid-column:1/-1; }
+  .meter { display:flex; align-items:baseline; gap:18px; }
+  .meter .big { font-size:44px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .meter .unit { color:var(--dim); }
+  .chip { display:inline-block; padding:2px 10px; border-radius:999px;
+          font-size:12px; background:#2a3140; margin:2px 4px 2px 0; }
+  .chip.ok { color:var(--ok); } .chip.bad { color:var(--bad); }
+  .chip.warn { color:var(--warn); }
+  .bar { height:10px; border-radius:5px; background:#2a3140; overflow:hidden; margin-top:8px; }
+  .bar>div { height:100%; background:linear-gradient(90deg,var(--ok),var(--warn) 65%,var(--bad)); width:0%; transition:width .3s; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:5px 8px; border-bottom:1px solid #262c37;
+          white-space:nowrap; }
+  th { color:var(--dim); font-weight:500; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  button { background:#2a3140; color:var(--ink); border:0; border-radius:6px;
+           padding:4px 10px; cursor:pointer; font-size:12px; }
+  button:hover { background:#39404f; }
+  button.danger { color:var(--bad); }
+  input[type=text], input[type=date], input[type=datetime-local], select {
+    background:#2a3140; border:0;
+    border-radius:6px; color:var(--ink); padding:6px 10px; font-size:13px; }
+  .tag { display:inline-flex; align-items:center; gap:4px; padding:1px 8px;
+         border-radius:999px; background:#2f4a6b; font-size:12px; margin:1px; }
+  .tag b { cursor:pointer; color:var(--dim); font-weight:600; }
+  .tag b:hover { color:var(--bad); }
+  select.addtag { font-size:11px; padding:2px 6px; max-width:70px; }
+  .heat { display:grid; grid-template-columns:88px repeat(24,1fr); gap:2px;
+          font-size:10px; align-items:center; }
+  .heat .cell { aspect-ratio:1.4/1; border-radius:2px; background:#242a35; }
+  .heat .lbl { color:var(--dim); padding-right:6px; text-align:right; }
+  .heat .hr { color:var(--dim); text-align:center; }
+  .scroll { max-height:420px; overflow-y:auto; }
+  audio { height:26px; vertical-align:middle; max-width:220px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .dim { color:var(--dim); }
+  canvas { max-height:280px; }
+</style>
+</head>
+<body>
+<h1>Kennel Noise Monitor <span id="livechips"></span>
+  <a href="/m" style="float:right;font-size:12px;color:var(--dim)">quick note (mobile) →</a></h1>
+<div class="grid">
+
+  <div class="card">
+    <h2>Live</h2>
+    <div class="meter">
+      <div><span class="big" id="laf">--</span> <span class="unit">dB LAeq,1s</span></div>
+      <div><span id="lafmax" style="font-size:24px">--</span> <span class="unit">LAFmax</span></div>
+      <div><span id="bg" style="font-size:24px">--</span> <span class="unit">bg LA90</span></div>
+    </div>
+    <div class="bar"><div id="livebar"></div></div>
+    <div id="livenote" class="dim" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card">
+    <h2>System</h2>
+    <div id="statuschips"></div>
+    <div id="statusdetail" class="dim" style="margin-top:8px"></div>
+  </div>
+
+  <div class="card wide">
+    <h2 class="row">Day view
+      <input type="date" id="daypick">
+      <span id="daysummary" class="dim"></span></h2>
+    <canvas id="daychart"></canvas>
+  </div>
+
+  <div class="card wide">
+    <h2>Barking heat-map (minutes of on-time per hour, last 28 days)</h2>
+    <div class="heat" id="heat"></div>
+  </div>
+
+  <div class="card wide">
+    <h2>Events (last 7 days)</h2>
+    <div class="scroll">
+    <table id="evtable">
+      <thead><tr><th>#</th><th>start</th><th class="num">dur</th>
+        <th class="num">LAFmax</th><th class="num">LAeq</th>
+        <th class="num">bg</th><th>tags</th><th>clip</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+    </div>
+  </div>
+
+  <div class="card wide">
+    <h2>Diary</h2>
+    <div class="row">
+      <input type="text" id="diarytext" placeholder="e.g. continuous barking, ~6 dogs in paddock" style="flex:1">
+      <label class="dim"><input type="checkbox" id="diaryretro"
+        onchange="$('#diarywhen').style.display=this.checked?'':'none'"> past time</label>
+      <input type="datetime-local" id="diarywhen" style="display:none">
+      <button onclick="addDiary()">Add entry</button>
+    </div>
+    <table id="diarytable" style="margin-top:10px"><tbody></tbody></table>
+  </div>
+
+</div>
+<script>
+const $ = s => document.querySelector(s);
+const fmtT = ts => new Date(ts*1000).toLocaleTimeString('en-GB');
+const fmtDT = ts => new Date(ts*1000).toLocaleString('en-GB');
+const j = async (url, opts) => (await fetch(url, opts)).json();
+
+/* ---- live ---- */
+async function pollLive() {
+  try {
+    const d = await j('/api/live');
+    if (!d.ok || d.age_s > 10) {
+      $('#laf').textContent = '--';
+      $('#livenote').textContent = d.reason || `stale (${d.age_s}s old)`;
+      $('#livechips').innerHTML = '<span class="chip bad">logger offline</span>';
+    } else {
+      $('#laf').textContent = d.laeq.toFixed(1);
+      $('#lafmax').textContent = d.lafmax.toFixed(1);
+      $('#bg').textContent = d.background === null ? '…' : d.background.toFixed(1);
+      $('#livebar').style.width = Math.min(100, Math.max(0, (d.laeq-20)/60*100)) + '%';
+      $('#livenote').textContent = '';
+      $('#livechips').innerHTML =
+        '<span class="chip ok">live</span>' +
+        (d.event_active ? '<span class="chip warn">EVENT</span>' : '') +
+        (d.recording_clip ? '<span class="chip warn">recording clip</span>' : '');
+    }
+  } catch (e) {
+    $('#livechips').innerHTML = '<span class="chip bad">dashboard error</span>';
+  }
+}
+
+/* ---- status ---- */
+async function loadStatus() {
+  const s = await j('/api/status');
+  const chips = [];
+  chips.push(s.capture_alive ? '<span class="chip ok">capture alive</span>'
+                             : '<span class="chip bad">no recent data</span>');
+  if (s.session) chips.push(`<span class="chip">session ${s.session.id}: ${s.session.position_id}</span>`);
+  if (s.calibration) {
+    const age = (s.now - s.calibration.ts_utc)/3600;
+    chips.push(`<span class="chip ${age>168?'warn':''}">cal ${s.calibration.offset_db.toFixed(1)} dB, ${age.toFixed(0)}h ago</span>`);
+  } else chips.push('<span class="chip warn">uncalibrated</span>');
+  chips.push(`<span class="chip ${s.disk_free_gb<20?'warn':''}">${s.disk_free_gb} GB free</span>`);
+  if (s.gaps_today.count) chips.push(`<span class="chip warn">${s.gaps_today.count} gaps today (${s.gaps_today.total_s}s)</span>`);
+  if (s.weather) chips.push(`<span class="chip ${s.weather.excluded?'warn':''}">wind ${s.weather.wind_ms ?? '?'} m/s, rain ${s.weather.precip_mm ?? '?'} mm${s.weather.excluded?' — EXCLUDED':''}</span>`);
+  $('#statuschips').innerHTML = chips.join('');
+  $('#statusdetail').textContent = s.last_second_utc ?
+    `last data ${fmtDT(s.last_second_utc)}` : 'no data yet';
+}
+
+/* ---- day chart ---- */
+let dayChart;
+async function loadDay(dateStr) {
+  const d = await j('/api/day' + (dateStr ? `?date=${dateStr}` : ''));
+  $('#daypick').value = d.date;
+  $('#daysummary').textContent =
+    `${d.events.length} events · on-time ${(d.on_time_s/60).toFixed(1)} min`;
+  const labels = d.intervals.map(i => fmtT(i.ts_utc).slice(0,5));
+  const mk = k => d.intervals.map(i => i[k]);
+  const evPts = d.events.map(e => ({
+    x: fmtT(e.start_utc).slice(0,5), y: e.lafmax }));
+  const cfg = {
+    data: { labels,
+      datasets: [
+        { type:'line', label:'LAeq,15min', data:mk('laeq'), borderColor:'#4fa3ff', tension:.25, pointRadius:0 },
+        { type:'line', label:'LA90', data:mk('la90'), borderColor:'#5fd38a', tension:.25, pointRadius:0 },
+        { type:'line', label:'LAFmax', data:mk('lafmax'), borderColor:'#39404f', borderDash:[4,3], tension:.1, pointRadius:0 },
+        { type:'scatter', label:'events (LAFmax)', data:evPts, backgroundColor:'#ff6b6b', pointRadius:4 },
+      ]},
+    options: {
+      animation:false, maintainAspectRatio:false, responsive:true,
+      scales: { y: { title:{display:true,text:'dB'}, grid:{color:'#262c37'} },
+                x: { grid:{color:'#262c37'}, ticks:{maxTicksLimit:16} } },
+      plugins: { legend: { labels:{color:'#e6e9ee'} } }
+    }
+  };
+  if (dayChart) dayChart.destroy();
+  if (window.Chart) dayChart = new Chart($('#daychart'), cfg);
+  else $('#daychart').replaceWith('charts unavailable offline — data still in tables');
+}
+
+/* ---- heatmap ---- */
+async function loadHeat() {
+  const h = await j('/api/history?days=28');
+  const el = $('#heat');
+  el.innerHTML = '<div></div>' + [...Array(24).keys()]
+    .map(i => `<div class="hr">${i}</div>`).join('');
+  const days = Object.keys(h.hour_matrix).sort();
+  for (const d of days) {
+    el.insertAdjacentHTML('beforeend', `<div class="lbl">${d.slice(5)}</div>`);
+    for (let hr = 0; hr < 24; hr++) {
+      const mins = (h.hour_matrix[d][hr] || 0) / 60;
+      const a = Math.min(1, mins / 10);  // saturate at ProPG 10 min/hr
+      const col = a === 0 ? '#242a35'
+        : `rgba(255,${Math.round(180-120*a)},80,${0.25+0.75*a})`;
+      el.insertAdjacentHTML('beforeend',
+        `<div class="cell" style="background:${col}" title="${d} ${hr}:00 — ${mins.toFixed(1)} min"></div>`);
+    }
+  }
+}
+
+/* ---- events & tags ---- */
+let allTags = [];
+async function loadTags() {
+  allTags = (await j('/api/tags')).map(t => t.name);
+}
+function tagCell(e) {
+  const chips = (e.tags || []).map(t =>
+    `<span class="tag">${t}<b title="remove tag" onclick="untag(${e.id},'${t}')">×</b></span>`).join('');
+  const opts = allTags.filter(t => !(e.tags || []).includes(t))
+    .map(t => `<option value="${t}">${t}</option>`).join('');
+  const sel = `<select class="addtag" onchange="addTagSel(${e.id}, this)">
+      <option value="">+ tag</option>${opts}
+      <option value="__new__">new tag…</option></select>`;
+  return chips + ' ' + sel;
+}
+async function loadEvents() {
+  await loadTags();
+  const evs = await j('/api/events?days=7');
+  const tb = $('#evtable tbody');
+  tb.innerHTML = '';
+  for (const e of evs) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${e.id}</td><td>${fmtDT(e.start_utc)}</td>
+      <td class="num">${(e.end_utc-e.start_utc).toFixed(0)}s</td>
+      <td class="num">${e.lafmax.toFixed(1)}</td>
+      <td class="num">${e.laeq.toFixed(1)}</td>
+      <td class="num">${e.background_db ? e.background_db.toFixed(1) : ''}</td>
+      <td>${tagCell(e)}</td>
+      <td>${e.redacted ? '<span class="dim">redacted</span>'
+           : e.has_clip ? `<audio controls preload="none" src="/clip/${e.id}"></audio>`
+           : '<span class="dim">—</span>'}</td>
+      <td>${e.redacted ? '' : `<button class="danger" onclick="redact(${e.id})">redact</button>`}</td>`;
+    tb.appendChild(tr);
+  }
+  if (!evs.length) tb.innerHTML = '<tr><td colspan="9" class="dim">no events</td></tr>';
+}
+async function addTagSel(id, sel) {
+  let name = sel.value;
+  sel.value = '';
+  if (!name) return;
+  if (name === '__new__') {
+    name = (prompt('New tag name:') || '').trim().toLowerCase();
+    if (!name) return;
+  }
+  await j(`/api/event/${id}/tags`, {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({add:name})});
+  loadEvents();
+}
+async function untag(id, name) {
+  await j(`/api/event/${id}/tags`, {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({remove:name})});
+  loadEvents();
+}
+async function redact(id) {
+  if (!confirm(`Redact event ${id}? The audio clip is permanently deleted.`)) return;
+  await j(`/api/event/${id}/redact`, {method:'POST',
+    headers:{'Content-Type':'application/json'}, body:'{}'});
+  loadEvents();
+}
+
+/* ---- diary ---- */
+async function loadDiary() {
+  const d = await j('/api/day');
+  const tb = $('#diarytable tbody');
+  tb.innerHTML = d.diary.map(x =>
+    `<tr><td class="dim">${fmtDT(x.ts_utc)}</td><td>${x.text}</td></tr>`).join('')
+    || '<tr><td class="dim">no entries today</td></tr>';
+}
+async function addDiary() {
+  const t = $('#diarytext').value.trim();
+  if (!t) return;
+  const body = {text: t};
+  if ($('#diaryretro').checked && $('#diarywhen').value) {
+    const ts = new Date($('#diarywhen').value).getTime() / 1000;
+    if (isNaN(ts)) { alert('Invalid date/time'); return; }
+    if (ts > Date.now()/1000 + 60) { alert('Diary time is in the future'); return; }
+    body.ts = ts;
+  }
+  await j('/api/diary', {method:'POST',
+    headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  $('#diarytext').value = '';
+  $('#diaryretro').checked = false;
+  $('#diarywhen').style.display = 'none';
+  loadDiary();
+}
+
+/* ---- wiring ---- */
+$('#daypick').addEventListener('change', e => loadDay(e.target.value));
+pollLive(); setInterval(pollLive, 1000);
+loadStatus(); setInterval(loadStatus, 15000);
+loadDay(); setInterval(() => { if (!$('#daypick').value ||
+  $('#daypick').value === new Date().toISOString().slice(0,10)) loadDay($('#daypick').value); }, 60000);
+loadHeat(); setInterval(loadHeat, 300000);
+loadEvents(); setInterval(loadEvents, 30000);
+loadDiary();
+</script>
+</body>
+</html>

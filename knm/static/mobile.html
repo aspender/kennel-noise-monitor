@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="theme-color" content="#0a0c10">
+<title>KNM quick note</title>
+<style>
+  /* Extra-dark palette: designed to be glanceable at 3am without dazzle */
+  :root { --bg:#0a0c10; --card:#141821; --ink:#b9c2d0; --dim:#5b6472;
+          --accent:#3a6ea5; --ok:#3f7d5a; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+         font:17px/1.4 -apple-system, "Segoe UI", Roboto, sans-serif;
+         padding:14px; max-width:520px; margin-inline:auto; }
+  h1 { font-size:15px; color:var(--dim); font-weight:500; margin:4px 0 14px;
+       display:flex; justify-content:space-between; align-items:baseline; }
+  h1 a { color:var(--dim); text-decoration:none; font-size:13px; }
+  .presets { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .presets button {
+    background:var(--card); color:var(--ink); border:1px solid #232a36;
+    border-radius:14px; padding:26px 10px; font-size:19px; font-weight:600;
+    cursor:pointer; touch-action:manipulation; }
+  .presets button:active { background:var(--accent); color:#fff; }
+  .free { display:flex; gap:10px; margin-top:14px; }
+  .free input { flex:1; background:var(--card); border:1px solid #232a36;
+    border-radius:12px; color:var(--ink); padding:14px; font-size:16px; }
+  .free button { background:var(--card); border:1px solid #232a36;
+    color:var(--ink); border-radius:12px; padding:0 20px; font-size:16px;
+    cursor:pointer; }
+  #toast { position:fixed; left:50%; bottom:28px; transform:translateX(-50%);
+    background:var(--ok); color:#fff; padding:10px 22px; border-radius:999px;
+    font-size:15px; opacity:0; transition:opacity .25s; pointer-events:none; }
+  #toast.show { opacity:1; }
+  #recent { margin-top:22px; font-size:14px; }
+  #recent .e { padding:8px 2px; border-bottom:1px solid #1b212c; }
+  #recent .t { color:var(--dim); margin-right:8px; font-variant-numeric:tabular-nums; }
+  #live { color:var(--dim); font-size:13px; margin-top:16px; text-align:center; }
+</style>
+</head>
+<body>
+<h1>Quick diary note <a href="/">full dashboard →</a></h1>
+<div class="presets" id="presets"></div>
+<div class="free">
+  <input type="text" id="freetext" placeholder="anything else…"
+         enterkeyhint="send">
+  <button onclick="sendFree()">Log</button>
+</div>
+<div id="recent"></div>
+<div id="live"></div>
+<div id="toast">logged ✓</div>
+<script>
+const $ = s => document.querySelector(s);
+const j = async (url, opts) => (await fetch(url, opts)).json();
+
+async function loadPresets() {
+  const p = await j('/api/presets');
+  $('#presets').innerHTML = p.map(t =>
+    `<button onclick="send('${t.replace(/'/g, "\\'")}')">${t}</button>`).join('');
+}
+
+let sending = false;
+async function send(text) {
+  if (sending) return;           // debounce double-taps
+  sending = true;
+  try {
+    await j('/api/diary', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({text})});
+    toast(); loadRecent();
+    if (navigator.vibrate) navigator.vibrate(30);
+  } finally { setTimeout(() => sending = false, 600); }
+}
+function sendFree() {
+  const t = $('#freetext').value.trim();
+  if (!t) return;
+  $('#freetext').value = '';
+  send(t);
+}
+$('#freetext').addEventListener('keydown', e => {
+  if (e.key === 'Enter') sendFree();
+});
+
+function toast() {
+  $('#toast').classList.add('show');
+  setTimeout(() => $('#toast').classList.remove('show'), 1400);
+}
+
+async function loadRecent() {
+  const d = await j('/api/day');
+  const rows = d.diary.slice(-6).reverse().map(x =>
+    `<div class="e"><span class="t">${new Date(x.ts_utc*1000)
+      .toLocaleTimeString('en-GB').slice(0,5)}</span>${x.text}</div>`);
+  $('#recent').innerHTML = rows.join('') ||
+    '<div class="e" style="color:var(--dim)">no notes yet today</div>';
+}
+
+async function pollLive() {
+  try {
+    const d = await j('/api/live');
+    $('#live').textContent = (d.ok && d.age_s < 10)
+      ? `live: ${d.laeq.toFixed(0)} dB${d.event_active ? ' · EVENT' : ''}`
+      : 'logger offline';
+  } catch (e) { $('#live').textContent = ''; }
+}
+
+loadPresets(); loadRecent();
+pollLive(); setInterval(pollLive, 2000);
+</script>
+</body>
+</html>

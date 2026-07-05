@@ -1,0 +1,70 @@
+# Kennel Noise Monitor configuration
+# Copy to ~/.knm/config.yaml and edit.
+
+# SQLite database location (directory is created if missing)
+database: ~/.knm/knm.sqlite
+
+# Audio
+sample_rate: 48000
+blocksize: 4800            # samples per processing block (100 ms)
+device: "Scarlett Solo USB" # input device name substring; `knm devices` to list
+
+# Calibration policy
+calibration_max_age_hours: 168   # warn if calibration older than 7 days
+
+# Live status file (written by the logger every second; read by the dashboard)
+live_file: ~/.knm/live.json
+
+# Quick-note presets shown on the mobile page (http://<mac-mini>:8321/m)
+diary_presets:
+  - Very loud
+  - Woken up
+  - Too early
+  - Too late
+
+# Bark-event detection & evidence clips
+events:
+  enabled: true
+  bg_window_s: 600          # rolling background window (live LA90 proxy)
+  bg_warmup_s: 60
+  onset_delta_db: 10.0      # trigger: LAFmax > background + this
+  abs_min_lafmax_db: 40.0   # ...and above this absolute floor (dB SPL)
+  merge_gap_s: 2            # merge events separated by <= this many quiet s
+  pre_roll_s: 5.0
+  post_roll_s: 10.0
+  max_clip_s: 60.0
+  clips_dir: ~/.knm/clips
+
+  # Spectral gate: only trigger when energy is bark-band dominant
+  # (250 Hz-2 kHz). Leave off until tuned against real tagged events.
+  band_gate_enabled: false
+  min_bark_band_ratio: 0.5
+
+clips_retention_days: 365
+
+# Octave-band analysis (63 Hz-8 kHz per-second Leq; feeds the spectral
+# gate, event bark_band_ratio, and future reports)
+bands:
+  enabled: true
+
+# Offline clip classification (knm classify) — see README for model download
+classifier:
+  model_path: ~/.knm/models/yamnet.tflite
+  class_map_path: ~/.knm/models/yamnet_class_map.csv
+  threshold: 0.4
+
+# Rolling raw-audio ring buffer (for retrospective clip extraction)
+ring:
+  enabled: true
+  dir: ~/.knm/ring
+  retention_hours: 48
+  segment_s: 900
+
+# Weather flagging (Open-Meteo, free, no key). Coordinates ~ Croft Farm.
+weather:
+  enabled: true
+  latitude: 51.8169
+  longitude: -0.3141
+  poll_s: 900
+  max_wind_ms: 5.0          # intervals above -> flagged excluded
+  max_precip_mm: 0.0        # any rain -> flagged excluded
