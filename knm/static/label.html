@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="theme-color" content="#0f1117">
+<title>What's that sound?</title>
+<style>
+  :root { --bg:#0f1117; --card:#191e28; --ink:#dfe4ec; --dim:#68727f;
+          --accent:#4fa3ff; --ok:#48b675; --gold:#e8b93c; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+         font:17px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif;
+         max-width:520px; margin-inline:auto; padding:14px;
+         display:flex; flex-direction:column; min-height:97vh; }
+  h1 { font-size:16px; font-weight:600; margin:2px 0 4px;
+       display:flex; justify-content:space-between; align-items:baseline; }
+  h1 a { color:var(--dim); text-decoration:none; font-size:13px; }
+  .progress { height:6px; background:#232a36; border-radius:3px; margin:8px 0 4px; }
+  .progress > div { height:100%; border-radius:3px; background:var(--ok);
+                    transition:width .4s; }
+  .statline { display:flex; justify-content:space-between; color:var(--dim);
+              font-size:13px; margin-bottom:10px; }
+  .card { background:var(--card); border-radius:16px; padding:18px;
+          border:1px solid #232a36; }
+  .meta { color:var(--dim); font-size:14px; margin-bottom:12px;
+          display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; }
+  .meta b { color:var(--ink); font-weight:600; }
+  #play { width:100%; padding:22px; font-size:22px; font-weight:700;
+          border:0; border-radius:14px; background:var(--accent); color:#fff;
+          cursor:pointer; touch-action:manipulation; }
+  #play.playing { background:#2c5b8f; }
+  audio { width:100%; margin-top:10px; }
+  .ask { text-align:center; color:var(--dim); margin:16px 0 10px; font-size:15px; }
+  .tags { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .tags button { padding:18px 8px; font-size:17px; font-weight:600;
+    background:#222937; color:var(--ink); border:1px solid #2c3545;
+    border-radius:12px; cursor:pointer; touch-action:manipulation; }
+  .tags button:active { background:var(--accent); color:#fff; }
+  .tags button.bark { background:#2a4a33; border-color:#3a6a48; }
+  .row2 { display:flex; gap:10px; margin-top:10px; }
+  .row2 button { flex:1; padding:12px; background:transparent; color:var(--dim);
+    border:1px dashed #2c3545; border-radius:12px; font-size:14px; cursor:pointer; }
+  #fx { position:fixed; inset:0; display:flex; align-items:center;
+        justify-content:center; font-size:64px; pointer-events:none;
+        opacity:0; transition:opacity .2s, transform .4s; transform:scale(.6); }
+  #fx.show { opacity:1; transform:scale(1.15); }
+  #milestone { text-align:center; color:var(--gold); font-size:15px;
+               min-height:22px; margin-top:10px; font-weight:600; }
+  #done { text-align:center; padding:40px 10px; display:none; }
+  #done .big { font-size:52px; }
+  .footer { margin-top:auto; text-align:center; color:var(--dim); font-size:12px;
+            padding-top:14px; }
+</style>
+</head>
+<body>
+<h1>What's that sound? <a href="/">dashboard →</a></h1>
+<div class="progress"><div id="bar"></div></div>
+<div class="statline">
+  <span id="global">…</span>
+  <span id="session">you: 0 this session</span>
+</div>
+
+<div class="card" id="game">
+  <div class="meta" id="meta"></div>
+  <button id="play" onclick="togglePlay()">▶ &nbsp;Listen</button>
+  <div id="player"></div>
+  <div class="ask">…then tap what you heard</div>
+  <div class="tags" id="tags"></div>
+  <div class="row2">
+    <button onclick="skip()">not sure — skip</button>
+    <button onclick="newTag()">something else…</button>
+  </div>
+  <div id="milestone"></div>
+</div>
+
+<div id="done">
+  <div class="big">🏆</div>
+  <h2>All labelled!</h2>
+  <p class="dim">Every clip has a tag. Check back after more events come in.</p>
+</div>
+
+<div id="fx"></div>
+<div class="footer">Labels train the bark detector — thank you!</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const j = async (url, opts) => (await fetch(url, opts)).json();
+
+let ev = null, sessionCount = 0, audio = null;
+const PRAISE = ['Nice!','Good ear!','Lovely.','Keep going!','Superb.','🐾'];
+const MILESTONES = {5:'🔥 5 in a row of listening!',10:'⭐ 10 labels — star listener!',
+  25:'🎖 25! The kennels fear you.',50:'🏅 50 labels. Legend.',
+  100:'👑 ONE HUNDRED. Croft Farm trembles.'};
+
+async function loadTags() {
+  const tags = await j('/api/tags');
+  const names = tags.map(t => t.name);
+  // bark first, then the rest by usage
+  names.sort((a, b) => (a === 'bark' ? -1 : b === 'bark' ? 1 : 0));
+  $('#tags').innerHTML = names.map(t =>
+    `<button class="${t==='bark'?'bark':''}" onclick="applyTag('${t}')">` +
+    (t === 'bark' ? '🐕 ' : '') + t + `</button>`).join('');
+}
+
+function setStats(d) {
+  if (d.total) {
+    $('#bar').style.width = (100 * d.labelled / d.total).toFixed(1) + '%';
+    $('#global').textContent =
+      `${d.labelled}/${d.total} labelled · ${d.remaining} to go`;
+  }
+  $('#session').textContent = `you: ${sessionCount} this session`;
+}
+
+async function loadNext(skipId) {
+  stopAudio();
+  const d = await j('/api/label/next' + (skipId ? `?skip=${skipId}` : ''));
+  setStats(d);
+  if (d.done) {
+    $('#game').style.display = 'none';
+    $('#done').style.display = 'block';
+    return;
+  }
+  ev = d.event;
+  const dur = (ev.end_utc - ev.start_utc).toFixed(0);
+  const when = new Date(ev.start_utc * 1000).toLocaleString('en-GB',
+    {weekday:'short', hour:'2-digit', minute:'2-digit', day:'numeric', month:'short'});
+  $('#meta').innerHTML =
+    `<span><b>#${ev.id}</b> · ${when}</span>` +
+    `<span>${dur}s · <b>${ev.lafmax.toFixed(0)} dB</b>` +
+    (ev.bark_score != null ? ` · AI: ${(ev.bark_score*100).toFixed(0)}% bark` : '') +
+    `</span>`;
+  $('#play').textContent = '▶  Listen';
+  $('#play').classList.remove('playing');
+}
+
+function stopAudio() {
+  if (audio) { audio.pause(); audio.remove(); audio = null; }
+}
+function togglePlay() {
+  if (audio && !audio.paused) { audio.pause(); $('#play').textContent = '▶  Listen';
+    $('#play').classList.remove('playing'); return; }
+  if (!audio) {
+    audio = document.createElement('audio');
+    audio.src = `/clip/${ev.id}`;
+    audio.onended = () => { $('#play').textContent = '↻  Listen again';
+      $('#play').classList.remove('playing'); };
+    $('#player').appendChild(audio);
+  }
+  audio.play();
+  $('#play').textContent = '⏸  Playing…';
+  $('#play').classList.add('playing');
+}
+
+let busy = false;
+async function applyTag(tag) {
+  if (!ev || busy) return;
+  busy = true;
+  try {
+    const counts = await j('/api/label', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({event_id: ev.id, tag})});
+    sessionCount++;
+    setStats(counts);
+    fx(tag === 'bark' ? '🐕' : '✅');
+    $('#milestone').textContent = MILESTONES[sessionCount]
+      || (sessionCount % 10 === 0 ? `⭐ ${sessionCount} labels!`
+          : PRAISE[Math.floor(Math.random() * PRAISE.length)]);
+    if (navigator.vibrate) navigator.vibrate(25);
+    await loadNext();
+  } finally { busy = false; }
+}
+function skip() { if (ev) loadNext(ev.id); }
+async function newTag() {
+  const t = (prompt('What did you hear?') || '').trim().toLowerCase();
+  if (!t) return;
+  await applyTag(t);
+  loadTags();
+}
+function fx(emoji) {
+  const el = $('#fx');
+  el.textContent = emoji;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 450);
+}
+
+loadTags();
+loadNext();
+</script>
+</body>
+</html>

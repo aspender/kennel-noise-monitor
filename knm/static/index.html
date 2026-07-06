@@ -58,7 +58,8 @@
 </head>
 <body>
 <h1>Kennel Noise Monitor <span id="livechips"></span>
-  <a href="/m" style="float:right;font-size:12px;color:var(--dim)">quick note (mobile) →</a></h1>
+  <span style="float:right;font-size:12px"><a href="/label" style="color:var(--dim)">labelling game →</a>
+  &nbsp;·&nbsp; <a href="/m" style="color:var(--dim)">quick note →</a></span></h1>
 <div class="grid">
 
   <div class="card">
@@ -91,14 +92,36 @@
   </div>
 
   <div class="card wide">
-    <h2>Events (last 7 days)</h2>
+    <h2 class="row">Events
+      <select id="f_days">
+        <option value="1">24 h</option>
+        <option value="7" selected>7 days</option>
+        <option value="28">28 days</option>
+      </select>
+      <input type="number" id="f_minlaf" placeholder="min LAFmax dB" style="width:110px">
+      <select id="f_tag"><option value="">any tag</option></select>
+      <label class="dim"><input type="checkbox" id="f_untagged"> untagged only</label>
+      <select id="f_sort">
+        <option value="time">newest first</option>
+        <option value="lafmax">loudest first</option>
+        <option value="duration">longest first</option>
+        <option value="score">bark score</option>
+      </select>
+      <span id="evcount" class="dim"></span>
+    </h2>
     <div class="scroll">
     <table id="evtable">
       <thead><tr><th>#</th><th>start</th><th class="num">dur</th>
         <th class="num">LAFmax</th><th class="num">LAeq</th>
-        <th class="num">bg</th><th>tags</th><th>clip</th><th></th></tr></thead>
+        <th class="num">bg</th><th class="num">score</th>
+        <th>tags</th><th>clip</th><th></th></tr></thead>
       <tbody></tbody>
     </table>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button onclick="evPage(-1)">← prev</button>
+      <span id="evpage" class="dim"></span>
+      <button onclick="evPage(1)">next →</button>
     </div>
   </div>
 
@@ -170,7 +193,9 @@ async function loadDay(dateStr) {
   const d = await j('/api/day' + (dateStr ? `?date=${dateStr}` : ''));
   $('#daypick').value = d.date;
   $('#daysummary').textContent =
-    `${d.events.length} events · on-time ${(d.on_time_s/60).toFixed(1)} min`;
+    `${d.n_events} events · on-time ${(d.on_time_s/60).toFixed(1)} min`
+    + (d.events.length < d.n_events
+       ? ` · chart shows loudest ${d.events.length}` : '');
   const labels = d.intervals.map(i => fmtT(i.ts_utc).slice(0,5));
   const mk = k => d.intervals.map(i => i[k]);
   const evPts = d.events.map(e => ({
@@ -217,8 +242,15 @@ async function loadHeat() {
 
 /* ---- events & tags ---- */
 let allTags = [];
+let evOffset = 0, evTotal = 0;
+const EV_LIMIT = 50;
 async function loadTags() {
   allTags = (await j('/api/tags')).map(t => t.name);
+  const sel = $('#f_tag');
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">any tag</option>' +
+    allTags.map(t => `<option value="${t}">${t}</option>`).join('');
+  sel.value = cur;
 }
 function tagCell(e) {
   const chips = (e.tags || []).map(t =>
@@ -230,12 +262,41 @@ function tagCell(e) {
       <option value="__new__">new tag…</option></select>`;
   return chips + ' ' + sel;
 }
+function playClip(id, btn) {
+  // lazy audio: only ever one <audio> element in the DOM
+  document.querySelectorAll('#evtable audio').forEach(a => {
+    const b = document.createElement('button');
+    b.textContent = '▶';
+    b.onclick = () => playClip(a.dataset.eid, b);
+    a.replaceWith(b);
+  });
+  const a = document.createElement('audio');
+  a.controls = true; a.autoplay = true;
+  a.src = `/clip/${id}`; a.dataset.eid = id;
+  btn.replaceWith(a);
+}
+function evQuery() {
+  const p = new URLSearchParams({
+    days: $('#f_days').value, limit: EV_LIMIT, offset: evOffset,
+    sort: $('#f_sort').value,
+    order: $('#f_sort').value === 'time' ? 'desc' : 'desc',
+  });
+  if ($('#f_minlaf').value) p.set('min_lafmax', $('#f_minlaf').value);
+  if ($('#f_tag').value) p.set('tag', $('#f_tag').value);
+  if ($('#f_untagged').checked) p.set('untagged', '1');
+  return p.toString();
+}
 async function loadEvents() {
   await loadTags();
-  const evs = await j('/api/events?days=7');
+  const d = await j('/api/events?' + evQuery());
+  evTotal = d.total;
+  $('#evcount').textContent = `${d.total} events`;
+  const from = d.total ? d.offset + 1 : 0;
+  $('#evpage').textContent =
+    `${from}–${Math.min(d.offset + EV_LIMIT, d.total)} of ${d.total}`;
   const tb = $('#evtable tbody');
   tb.innerHTML = '';
-  for (const e of evs) {
+  for (const e of d.events) {
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td>${e.id}</td><td>${fmtDT(e.start_utc)}</td>
@@ -243,15 +304,30 @@ async function loadEvents() {
       <td class="num">${e.lafmax.toFixed(1)}</td>
       <td class="num">${e.laeq.toFixed(1)}</td>
       <td class="num">${e.background_db ? e.background_db.toFixed(1) : ''}</td>
+      <td class="num">${e.bark_score != null ? e.bark_score.toFixed(2) : ''}</td>
       <td>${tagCell(e)}</td>
-      <td>${e.redacted ? '<span class="dim">redacted</span>'
-           : e.has_clip ? `<audio controls preload="none" src="/clip/${e.id}"></audio>`
-           : '<span class="dim">—</span>'}</td>
+      <td class="clipcell">${e.redacted ? '<span class="dim">redacted</span>'
+           : e.has_clip ? '' : '<span class="dim">—</span>'}</td>
       <td>${e.redacted ? '' : `<button class="danger" onclick="redact(${e.id})">redact</button>`}</td>`;
     tb.appendChild(tr);
+    if (e.has_clip && !e.redacted) {
+      const b = document.createElement('button');
+      b.textContent = '▶';
+      b.onclick = () => playClip(e.id, b);
+      tr.querySelector('.clipcell').appendChild(b);
+    }
   }
-  if (!evs.length) tb.innerHTML = '<tr><td colspan="9" class="dim">no events</td></tr>';
+  if (!d.events.length) tb.innerHTML = '<tr><td colspan="10" class="dim">no events match</td></tr>';
 }
+function evPage(dir) {
+  const next = evOffset + dir * EV_LIMIT;
+  if (next < 0 || next >= evTotal) return;
+  evOffset = next;
+  loadEvents();
+}
+function evFilterChanged() { evOffset = 0; loadEvents(); }
+for (const id of ['f_days','f_minlaf','f_tag','f_untagged','f_sort'])
+  document.getElementById(id).addEventListener('change', evFilterChanged);
 async function addTagSel(id, sel) {
   let name = sel.value;
   sel.value = '';
@@ -311,7 +387,12 @@ loadStatus(); setInterval(loadStatus, 15000);
 loadDay(); setInterval(() => { if (!$('#daypick').value ||
   $('#daypick').value === new Date().toISOString().slice(0,10)) loadDay($('#daypick').value); }, 60000);
 loadHeat(); setInterval(loadHeat, 300000);
-loadEvents(); setInterval(loadEvents, 30000);
+loadEvents();
+// auto-refresh events only on the first page with no clip playing,
+// so paging and review are never yanked away mid-use
+setInterval(() => {
+  if (evOffset === 0 && !document.querySelector('#evtable audio')) loadEvents();
+}, 60000);
 loadDiary();
 </script>
 </body>

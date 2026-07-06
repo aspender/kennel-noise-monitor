@@ -105,12 +105,19 @@ def test_dashboard_api(tmp_path):
 
         day, _, _ = get(base, "/api/day")
         assert len(day["intervals"]) == 4
-        assert len(day["events"]) == 2
+        assert day["n_events"] == 2
         assert day["on_time_s"] == 17.0
         assert day["diary"][0]["text"] == "test diary entry"
+        # day events are slim (chart payload): id/start/lafmax only
         ev = [e for e in day["events"] if e["id"] == eid][0]
-        assert ev["has_clip"] is True
-        assert "clip_path" not in ev  # path never exposed to the browser
+        assert set(ev.keys()) == {"id", "start_utc", "lafmax"}
+
+        # full event data via the paged endpoint
+        d0, _, _ = get(base, "/api/events?days=7")
+        assert d0["total"] == 2
+        full = [e for e in d0["events"] if e["id"] == eid][0]
+        assert full["has_clip"] is True
+        assert "clip_path" not in full  # path never exposed to the browser
 
         h, _, _ = get(base, "/api/history?days=7")
         today = time.strftime("%Y-%m-%d")
@@ -133,8 +140,8 @@ def test_dashboard_api(tmp_path):
         r, code = post(base, f"/api/event/{eid}/tags", {"add": "bark"})
         assert code == 200
         post(base, f"/api/event/{eid}/tags", {"add": "Lawnmower"})
-        evs, _, _ = get(base, "/api/events?days=7")
-        e = [x for x in evs if x["id"] == eid][0]
+        d1, _, _ = get(base, "/api/events?days=7")
+        e = [x for x in d1["events"] if x["id"] == eid][0]
         assert e["tags"] == ["bark", "lawnmower"]  # normalised lowercase
         assert "label" not in e
         tags, _, _ = get(base, "/api/tags")
@@ -143,18 +150,17 @@ def test_dashboard_api(tmp_path):
 
         # remove a tag
         post(base, f"/api/event/{eid}/tags", {"remove": "bark"})
-        evs, _, _ = get(base, "/api/events?days=7")
-        assert [x for x in evs if x["id"] == eid][0]["tags"] == ["lawnmower"]
+        d2, _, _ = get(base, "/api/events?days=7")
+        assert [x for x in d2["events"] if x["id"] == eid][0]["tags"] == ["lawnmower"]
 
         # create tag directly
         post(base, "/api/tags", {"name": "delivery van"})
         tags, _, _ = get(base, "/api/tags")
         assert "delivery van" in [t["name"] for t in tags]
 
-        # day endpoint carries tags too
-        dayd, _, _ = get(base, "/api/day")
-        ev_day = [x for x in dayd["events"] if x["id"] == eid][0]
-        assert ev_day["tags"] == ["lawnmower"]
+        # tag filter on the paged endpoint
+        dtf, _, _ = get(base, "/api/events?days=7&tag=lawnmower")
+        assert dtf["total"] == 1 and dtf["events"][0]["id"] == eid
 
         # retrospective diary entry via ts
         past = time.time() - 3 * 3600
@@ -171,8 +177,8 @@ def test_dashboard_api(tmp_path):
 
         # redact deletes the clip and hides it
         post(base, f"/api/event/{eid}/redact", {})
-        evs, _, _ = get(base, "/api/events?days=7")
-        e = [x for x in evs if x["id"] == eid][0]
+        dr, _, _ = get(base, "/api/events?days=7")
+        e = [x for x in dr["events"] if x["id"] == eid][0]
         assert e["redacted"] == 1 and e["has_clip"] is False
         assert not Path(tmp_path / "clip.wav").exists()
         try:
@@ -181,6 +187,140 @@ def test_dashboard_api(tmp_path):
         except urllib.error.HTTPError as ex:
             raised = ex.code == 404
         assert raised
+    finally:
+        httpd.shutdown()
+
+
+def test_events_pagination_and_filters(tmp_path):
+    """1500+ events must never reach the browser in one response."""
+    db = tmp_path / "p.sqlite"
+    store = Store(db)
+    sid = store.start_session("garden")
+    now = time.time()
+    n = 130
+    ids = []
+    for i in range(n):
+        class Ev:
+            start_ts = now - 3600 - i * 20
+            end_ts = start_ts + 5
+            n_seconds = 5
+            lafmax = 45.0 + (i % 40)
+            laeq, background_db = 40.0, 30.0
+        ids.append(store.write_event(sid, Ev))
+    store.tag_event(ids[0], "bark")
+    store.commit()
+    store.close()
+    live = tmp_path / "live.json"
+    live.write_text(json.dumps({"ok": True, "ts": time.time(), "laeq": 40.0,
+                                "lafmax": 50.0, "background": 30.0,
+                                "event_active": False,
+                                "recording_clip": False}))
+    httpd = serve(str(db), str(live), {}, host="127.0.0.1", port=0)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # default page: 50 rows, total reported
+        d, _, _ = get(base, "/api/events?days=7")
+        assert d["total"] == n and len(d["events"]) == 50
+        # paging: no overlap, correct remainder on the last page
+        d2, _, _ = get(base, "/api/events?days=7&offset=100")
+        assert len(d2["events"]) == 30
+        ids_p1 = {e["id"] for e in d["events"]}
+        ids_p3 = {e["id"] for e in d2["events"]}
+        assert not ids_p1 & ids_p3
+        # limit is capped server-side
+        d3, _, _ = get(base, "/api/events?days=7&limit=100000")
+        assert len(d3["events"]) <= 500
+        # min_lafmax filter
+        d4, _, _ = get(base, "/api/events?days=7&min_lafmax=80")
+        assert d4["total"] == sum(1 for i in range(n) if 45 + (i % 40) >= 80)
+        # untagged filter
+        d5, _, _ = get(base, "/api/events?days=7&untagged=1")
+        assert d5["total"] == n - 1
+        # sort by loudest
+        d6, _, _ = get(base, "/api/events?days=7&sort=lafmax&order=desc")
+        laf = [e["lafmax"] for e in d6["events"]]
+        assert laf == sorted(laf, reverse=True)
+    finally:
+        httpd.shutdown()
+
+
+def test_labelling_game(tmp_path):
+    import numpy as np
+
+    from knm import audioio
+
+    db = tmp_path / "l.sqlite"
+    store = Store(db)
+    sid = store.start_session("garden")
+    now = time.time()
+    ids = []
+    for i in range(4):
+        class Ev:
+            start_ts = now - 3600 - i * 100
+            end_ts = start_ts + 4
+            n_seconds = 4
+            lafmax = 50.0 + i
+            laeq, background_db = 45.0, 30.0
+        eid = store.write_event(sid, Ev)
+        clip = tmp_path / f"c{i}.wav"
+        w = audioio.AudioWriter(clip, 8000)
+        w.write(np.zeros(2000))
+        w.close()
+        store.attach_clip([eid], str(clip), Ev.start_ts,
+                          audioio.sha256_file(clip))
+        if i % 2 == 0:
+            store.set_bark_score(eid, 0.4 + 0.1 * i)
+        ids.append(eid)
+    # one pre-labelled event (must never be served)
+    store.tag_event(ids[3], "vehicle")
+    store.commit()
+    store.close()
+    live = tmp_path / "live.json"
+    live.write_text(json.dumps({"ok": True, "ts": time.time(), "laeq": 40.0,
+                                "lafmax": 50.0, "background": 30.0,
+                                "event_active": False,
+                                "recording_clip": False}))
+    httpd = serve(str(db), str(live), {}, host="127.0.0.1", port=0)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urllib.request.urlopen(base + "/label", timeout=10) as r:
+            assert "What" in r.read().decode()
+
+        d, _, _ = get(base, "/api/label/next")
+        assert d["total"] == 4 and d["labelled"] == 1 and d["remaining"] == 3
+        assert d["event"]["id"] in ids[:3]  # never the pre-labelled one
+        assert "clip_path" not in d["event"]
+        first = d["event"]["id"]
+
+        # a second concurrent labeller gets a different clip (serving TTL)
+        d2, _, _ = get(base, "/api/label/next")
+        assert d2["event"]["id"] != first
+
+        # label everything
+        served = {first, d2["event"]["id"]}
+        counts, code = post(base, "/api/label",
+                            {"event_id": first, "tag": "bark"})
+        assert code == 200 and counts["labelled"] == 2
+        post(base, "/api/label", {"event_id": d2["event"]["id"], "tag": "other"})
+        d3, _, _ = get(base, "/api/label/next")
+        last = d3["event"]["id"]
+        assert last not in served and last in ids[:3]
+        post(base, "/api/label", {"event_id": last, "tag": "bark"})
+
+        d4, _, _ = get(base, "/api/label/next")
+        assert d4.get("done") is True and d4["remaining"] == 0
+
+        # labels landed as ordinary tags
+        con = __import__("sqlite3").connect(db)
+        n_bark = con.execute(
+            "SELECT COUNT(*) FROM event_tags et JOIN tags t ON t.id=et.tag_id"
+            " WHERE t.name='bark'").fetchone()[0]
+        con.close()
+        assert n_bark == 2
     finally:
         httpd.shutdown()
 

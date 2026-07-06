@@ -38,6 +38,13 @@ consultant's compliant assessment. Every export should say so.
   hour×date barking heat-map, event review with in-browser playback,
   tagging, redaction, diary; plus a minimal dark mobile page (`/m`) with
   one-tap preset notes for bedside use.
+- **Labelling game** (`/label`) — mobile one-clip-at-a-time tag tool with
+  progress bar, streaks and milestones, built for crowdsourcing labels
+  from family members. Selection is active-learning weighted: ~50% the
+  classifier's most uncertain clips (bark_score nearest 0.5), ~25% the
+  loudest unlabelled, ~25% random; a clip served to one person is held
+  back for 5 minutes so several people can label concurrently. Labels
+  land as ordinary event tags and feed threshold tuning.
 - **Classification** — offline YAMNet scoring of event clips
   (`knm classify`), bark auto-tagging above a configurable threshold.
 - **Robustness** — auto-restart with gap logging on device loss, crash
@@ -113,6 +120,7 @@ knm status                    # from another terminal
 knm dashboard                 # http://127.0.0.1:8321
 knm dashboard --host 0.0.0.0  # LAN (no auth — trusted networks only)
                               # mobile quick-note page at /m
+                              # labelling game at /label
 
 knm session end
 knm export --what intervals --out intervals.csv       # also: seconds,

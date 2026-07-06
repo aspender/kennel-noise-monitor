@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import shutil
 import sqlite3
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,6 +58,10 @@ class Api:
         self.db_path = db_path
         self.live_file = Path(live_file).expanduser()
         self.cfg = cfg
+        # events recently served to labellers (avoids two family members
+        # getting the same clip); event_id -> served_at
+        self._serving: dict[int, float] = {}
+        self._serving_lock = threading.Lock()
 
     def _db(self):
         con = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True,
@@ -156,15 +162,18 @@ class Api:
             weather = [dict(r) for r in con.execute(
                 "SELECT * FROM weather WHERE ts_utc>=? AND ts_utc<?"
                 " ORDER BY ts_utc", (t0, t1))]
-            self._attach_tags(con, events)
         finally:
             con.close()
-        for e in events:
-            e["has_clip"] = bool(e["clip_path"]) and not e["redacted"]
-            e.pop("clip_path", None)
         on_time = sum(e["end_utc"] - e["start_utc"] for e in events)
-        return {"date": date_str, "intervals": intervals, "events": events,
-                "diary": diary, "weather": weather,
+        n_events = len(events)
+        # keep the day payload light: chart only needs time + level, and
+        # with very busy days only the loudest markers are useful anyway
+        events.sort(key=lambda e: e["lafmax"], reverse=True)
+        slim = [{"id": e["id"], "start_utc": e["start_utc"],
+                 "lafmax": e["lafmax"]} for e in events[:500]]
+        slim.sort(key=lambda e: e["start_utc"])
+        return {"date": date_str, "intervals": intervals, "events": slim,
+                "n_events": n_events, "diary": diary, "weather": weather,
                 "on_time_s": round(on_time, 1)}
 
     def history(self, days: int) -> dict:
@@ -201,20 +210,125 @@ class Api:
             matrix[d][lt.tm_hour] += dur
         return {"days": days, "daily": daily, "hour_matrix": matrix}
 
-    def events(self, days: int) -> list[dict]:
+    def events(self, days: float, limit: int = 50, offset: int = 0,
+               min_lafmax: float | None = None, tag: str | None = None,
+               untagged: bool = False, sort: str = "time",
+               order: str = "desc") -> dict:
+        """Paged, filtered event query. Returns {total, events} so the UI
+        never has to hold more than one page in the DOM."""
         t0 = time.time() - days * 86400
+        where = ["start_utc>=?"]
+        args: list = [t0]
+        if min_lafmax is not None:
+            where.append("lafmax>=?")
+            args.append(min_lafmax)
+        if tag:
+            where.append(
+                "id IN (SELECT et.event_id FROM event_tags et"
+                " JOIN tags t ON t.id=et.tag_id WHERE t.name=?)")
+            args.append(tag.strip().lower())
+        if untagged:
+            where.append("id NOT IN (SELECT event_id FROM event_tags)")
+        w = " AND ".join(where)
+        col = {"time": "start_utc", "lafmax": "lafmax",
+               "duration": "(end_utc-start_utc)",
+               "score": "bark_score"}.get(sort, "start_utc")
+        direction = "ASC" if order == "asc" else "DESC"
+        limit = max(1, min(int(limit), 500))
+        offset = max(0, int(offset))
         con = self._db()
         try:
+            total = con.execute(
+                f"SELECT COUNT(*) FROM events WHERE {w}", args).fetchone()[0]
             rows = [dict(r) for r in con.execute(
-                "SELECT * FROM events WHERE start_utc>=?"
-                " ORDER BY start_utc DESC", (t0,))]
+                f"SELECT * FROM events WHERE {w}"
+                f" ORDER BY {col} {direction}, id DESC LIMIT ? OFFSET ?",
+                args + [limit, offset])]
             self._attach_tags(con, rows)
         finally:
             con.close()
         for e in rows:
             e["has_clip"] = bool(e["clip_path"]) and not e["redacted"]
             e.pop("clip_path", None)
-        return rows
+        return {"total": total, "offset": offset, "limit": limit,
+                "events": rows}
+
+    # -- labelling game --------------------------------------------------
+
+    SERVING_TTL_S = 300
+
+    def _label_counts(self, con) -> dict:
+        total = con.execute(
+            "SELECT COUNT(*) FROM events WHERE clip_path IS NOT NULL"
+            " AND redacted=0").fetchone()[0]
+        labelled = con.execute(
+            "SELECT COUNT(*) FROM events WHERE clip_path IS NOT NULL"
+            " AND redacted=0 AND id IN (SELECT event_id FROM event_tags)"
+        ).fetchone()[0]
+        return {"total": total, "labelled": labelled,
+                "remaining": total - labelled}
+
+    def label_next(self, skip_id: int | None = None) -> dict:
+        """Pick the next clip to label.
+
+        Selection (active learning rather than pure random):
+          ~50%  most uncertain by classifier (bark_score nearest 0.5) —
+                these labels teach us the most about the right threshold;
+          ~25%  loudest unlabelled — the events that matter most as evidence;
+          ~25%  pure random — keeps coverage honest and un-biased.
+        Recently served events are excluded for 5 minutes so several people
+        can label in parallel without collisions.
+        """
+        con = self._db()
+        try:
+            counts = self._label_counts(con)
+            rows = con.execute(
+                "SELECT id, lafmax, bark_score FROM events"
+                " WHERE clip_path IS NOT NULL AND redacted=0"
+                " AND id NOT IN (SELECT event_id FROM event_tags)"
+            ).fetchall()
+        finally:
+            con.close()
+        now = time.time()
+        with self._serving_lock:
+            self._serving = {k: v for k, v in self._serving.items()
+                             if now - v < self.SERVING_TTL_S}
+            pool = [r for r in rows if r["id"] not in self._serving
+                    and r["id"] != skip_id]
+            if not pool:
+                pool = [r for r in rows if r["id"] != skip_id]  # near the end
+            if not pool:
+                return {"done": True, **counts}
+            r = random.random()
+            scored = [x for x in pool if x["bark_score"] is not None]
+            if r < 0.5 and scored:
+                scored.sort(key=lambda x: abs(x["bark_score"] - 0.5))
+                pick = random.choice(scored[:20])
+            elif r < 0.75:
+                loud = sorted(pool, key=lambda x: x["lafmax"], reverse=True)
+                pick = random.choice(loud[:20])
+            else:
+                pick = random.choice(pool)
+            self._serving[pick["id"]] = now
+        con = self._db()
+        try:
+            ev = dict(con.execute("SELECT * FROM events WHERE id=?",
+                                  (pick["id"],)).fetchone())
+        finally:
+            con.close()
+        ev.pop("clip_path", None)
+        ev.pop("label", None)
+        return {"event": ev, **counts}
+
+    def label_apply(self, event_id: int, tag: str) -> dict:
+        self.tag_event(event_id, tag, None)
+        with self._serving_lock:
+            self._serving.pop(event_id, None)
+        con = self._db()
+        try:
+            return self._label_counts(con)
+        finally:
+            con.close()
 
     def clip_path(self, event_id: int) -> str | None:
         con = self._db()
@@ -331,6 +445,13 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path in ("/m", "/m/", "/mobile"):
                 html = (STATIC_DIR / "mobile.html").read_bytes()
                 self._send(200, html, "text/html; charset=utf-8")
+            elif url.path in ("/label", "/label/"):
+                html = (STATIC_DIR / "label.html").read_bytes()
+                self._send(200, html, "text/html; charset=utf-8")
+            elif url.path == "/api/label/next":
+                skip = q.get("skip", [None])[0]
+                self._json(self.api.label_next(
+                    int(skip) if skip else None))
             elif url.path == "/api/presets":
                 self._json(self.api.cfg.get("diary_presets",
                                             DEFAULT_PRESETS))
@@ -343,7 +464,17 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/api/history":
                 self._json(self.api.history(int(q.get("days", ["28"])[0])))
             elif url.path == "/api/events":
-                self._json(self.api.events(int(q.get("days", ["7"])[0])))
+                mlx = q.get("min_lafmax", [None])[0]
+                self._json(self.api.events(
+                    days=float(q.get("days", ["7"])[0]),
+                    limit=int(q.get("limit", ["50"])[0]),
+                    offset=int(q.get("offset", ["0"])[0]),
+                    min_lafmax=float(mlx) if mlx else None,
+                    tag=q.get("tag", [None])[0],
+                    untagged=q.get("untagged", ["0"])[0] == "1",
+                    sort=q.get("sort", ["time"])[0],
+                    order=q.get("order", ["desc"])[0],
+                ))
             elif url.path == "/api/tags":
                 self._json(self.api.tags())
             elif url.path.startswith("/clip/"):
@@ -376,6 +507,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.api.add_diary(text, body.get("ts"))
                 self._json({"ok": True})
+            elif url.path == "/api/label":
+                eid = body.get("event_id")
+                tag = (body.get("tag") or "").strip()
+                if not eid or not tag:
+                    self._json({"error": "event_id and tag required"}, 400)
+                    return
+                self._json(self.api.label_apply(int(eid), tag))
             elif url.path == "/api/tags":
                 name = (body.get("name") or "").strip()
                 if not name:
