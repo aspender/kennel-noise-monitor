@@ -318,6 +318,19 @@ def cmd_weather(args, cfg):
     store.close()
 
 
+def cmd_fetch_model(args, cfg):
+    from .classify import ClassifierUnavailable, fetch_model
+
+    try:
+        res = fetch_model(cfg.get("classifier", {}))
+    except ClassifierUnavailable as e:
+        print(f"fetch failed: {e}")
+        sys.exit(1)
+    print(f"model:     {res['model']} ({res['model_bytes']:,} bytes)")
+    print(f"class map: {res['class_map']}")
+    print(f"dog classes: {res['bark_classes']}")
+
+
 def cmd_classify(args, cfg):
     from .classify import ClassifierUnavailable, classify_events
 
@@ -458,6 +471,8 @@ def main(argv=None):
     pw.add_argument("action", choices=["now", "backfill"])
     pw.add_argument("--days", type=int, default=7)
 
+    sub.add_parser("fetch-model")
+
     pcls = sub.add_parser("classify")
     pcls.add_argument("--days", type=float, default=7)
     pcls.add_argument("--threshold", type=float, default=None,
@@ -501,6 +516,7 @@ def main(argv=None):
         "weather": cmd_weather,
         "dashboard": cmd_dashboard,
         "classify": cmd_classify,
+        "fetch-model": cmd_fetch_model,
     }[args.cmd](args, cfg)
 
 

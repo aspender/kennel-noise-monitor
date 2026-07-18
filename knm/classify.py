@@ -36,15 +36,61 @@ MODEL_SAMPLE_RATE = 16000
 FRAME_SAMPLES = 15600          # 0.975 s, fixed input of the tflite model
 HOP_SAMPLES = FRAME_SAMPLES // 2
 
-# AudioSet classes counted as dog vocalisation (matched case-insensitively
-# against the class map names)
-BARK_CLASS_KEYWORDS = (
-    "dog", "bark", "howl", "bow-wow", "growling", "whimper", "yip",
-)
+# AudioSet classes counted as dog vocalisation — exact display names from
+# yamnet_class_map.csv (indices 69-75, 117 in the current map). Exact
+# matching matters: a keyword match on "whimper" would wrongly include the
+# *human* "Whimper" class (index 21).
+BARK_CLASS_NAMES = {
+    "dog", "bark", "yip", "howl", "bow-wow", "growling", "whimper (dog)",
+    "canidae, dogs, wolves",
+}
 
 
 class ClassifierUnavailable(RuntimeError):
     pass
+
+
+KAGGLE_MODEL = "google/yamnet/tfLite/classification-tflite"
+CLASS_MAP_URL = ("https://raw.githubusercontent.com/tensorflow/models/"
+                 "master/research/audioset/yamnet/yamnet_class_map.csv")
+
+
+def fetch_model(cfg: dict | None = None) -> dict:
+    """Download the YAMNet tflite model (via kagglehub, anonymous for
+    public models) and the class map, into the configured paths."""
+    import shutil
+    import urllib.request
+
+    c = {**DEFAULTS, **(cfg or {})}
+    model_dst = Path(str(c["model_path"])).expanduser()
+    cmap_dst = Path(str(c["class_map_path"])).expanduser()
+    model_dst.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        import kagglehub  # type: ignore
+    except ImportError:
+        raise ClassifierUnavailable(
+            "kagglehub not installed — pip install kagglehub")
+    src_dir = Path(kagglehub.model_download(KAGGLE_MODEL))
+    tflites = sorted(src_dir.rglob("*.tflite"))
+    if not tflites:
+        raise ClassifierUnavailable(
+            f"no .tflite found in kagglehub download at {src_dir}")
+    shutil.copyfile(tflites[0], model_dst)
+
+    with urllib.request.urlopen(CLASS_MAP_URL, timeout=30) as r:
+        cmap_dst.write_bytes(r.read())
+
+    # sanity checks
+    if model_dst.stat().st_size < 1_000_000:
+        raise ClassifierUnavailable(
+            f"model file suspiciously small ({model_dst.stat().st_size} B)")
+    idx = YamnetClassifier._bark_indices(cmap_dst)
+    if not idx:
+        raise ClassifierUnavailable("class map has no dog classes — "
+                                    "download may be corrupt")
+    return {"model": str(model_dst), "class_map": str(cmap_dst),
+            "model_bytes": model_dst.stat().st_size, "bark_classes": idx}
 
 
 def _load_interpreter(model_path: Path):
@@ -102,8 +148,8 @@ class YamnetClassifier:
         idx = []
         with open(cmap, newline="") as f:
             for row in csv.DictReader(f):
-                name = row.get("display_name", "").lower()
-                if any(k in name for k in BARK_CLASS_KEYWORDS):
+                name = row.get("display_name", "").strip().lower()
+                if name in BARK_CLASS_NAMES:
                     idx.append(int(row["index"]))
         return idx
 

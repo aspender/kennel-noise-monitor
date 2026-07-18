@@ -156,15 +156,21 @@ launchctl load ~/Library/LaunchAgents/com.kennelnoise.logger.plist
 
 `knm classify` scores each event clip with YAMNet (AudioSet) and writes a
 0–1 `bark_score`; `--auto-tag` tags events ≥ threshold as `bark`. One-off
-model download:
+model download (TF Hub's old direct URLs are gone — models moved to
+Kaggle, which allows anonymous downloads of public models via kagglehub):
 
 ```bash
-mkdir -p ~/.knm/models
-curl -L -o ~/.knm/models/yamnet.tflite \
-  "https://storage.googleapis.com/tfhub-lite-models/google/lite-model/yamnet/classification/tflite/1.tflite"
-curl -L -o ~/.knm/models/yamnet_class_map.csv \
-  "https://raw.githubusercontent.com/tensorflow/models/master/research/audioset/yamnet/yamnet_class_map.csv"
+pip install kagglehub
+knm fetch-model     # downloads yamnet.tflite (via Kaggle) + class map
+                    # (GitHub) into the paths set in config
 ```
+
+Manual fallback if kagglehub is unavailable: download the "TFLite ·
+classification-tflite" variant from
+https://www.kaggle.com/models/google/yamnet (browser, free account),
+save it as `~/.knm/models/yamnet.tflite`, and fetch the class map from
+https://raw.githubusercontent.com/tensorflow/models/master/research/audioset/yamnet/yamnet_class_map.csv
+to `~/.knm/models/yamnet_class_map.csv`.
 
 Classification is offline, never in the capture path.
 

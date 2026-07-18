@@ -129,6 +129,31 @@ def test_resample_to_16k():
     assert abs(np.sqrt(np.mean(y ** 2)) - 0.5 / math.sqrt(2)) < 0.01
 
 
+def test_bark_class_selection_exact_names(tmp_path):
+    """Human 'Whimper' (21) must NOT count as dog; 'Whimper (dog)' (75)
+    must. Excerpt from the real yamnet_class_map.csv."""
+    from knm.classify import YamnetClassifier
+
+    cmap = tmp_path / "map.csv"
+    cmap.write_text(
+        "index,mid,display_name\n"
+        "21,/m/07qz6j3,Whimper\n"
+        "69,/m/0bt9lr,Dog\n"
+        "70,/m/05tny_,Bark\n"
+        "71,/m/07r_k2n,Yip\n"
+        "72,/m/07qf0zm,Howl\n"
+        "73,/m/07rc7d9,Bow-wow\n"
+        "74,/m/0ghcn6,Growling\n"
+        "75,/t/dd00136,Whimper (dog)\n"
+        "117,/m/01z5f,\"Canidae, dogs, wolves\"\n"
+        "301,/m/0k4j,Car\n"
+        "340,/m/01yg9g,Lawn mower\n"
+    )
+    idx = YamnetClassifier._bark_indices(cmap)
+    assert idx == [69, 70, 71, 72, 73, 74, 75, 117]
+    assert 21 not in idx and 301 not in idx
+
+
 def _mk_event_with_clip(store, sid, tmp_path, name, start, loud):
     class Ev:
         start_ts, end_ts, n_seconds = start, start + 3, 3
