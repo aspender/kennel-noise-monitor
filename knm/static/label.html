@@ -65,6 +65,9 @@
   <div class="meta" id="meta"></div>
   <button id="play" onclick="togglePlay()">▶ &nbsp;Listen</button>
   <div id="player"></div>
+  <div id="odhint" style="display:none; text-align:center; color:var(--gold);
+       font-size:14px; margin-top:10px">🔊 Unusually loud — could this be
+       your own dog?</div>
   <div class="ask">…then tap what you heard</div>
   <div class="tags" id="tags"></div>
   <div class="row2">
@@ -132,6 +135,12 @@ async function loadNext(skipId) {
     `</span>`;
   $('#play').textContent = '▶  Listen';
   $('#play').classList.remove('playing');
+  const hint = $('#odhint');
+  if (d.own_dog_hint) {
+    hint.textContent =
+      `🔊 Unusually loud — could this be ${d.own_dog_hint} (your own dog)?`;
+    hint.style.display = '';
+  } else hint.style.display = 'none';
 }
 
 function stopAudio() {

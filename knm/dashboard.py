@@ -34,6 +34,10 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import numpy as np
+
+from .util import exclude_tags_from_cfg, own_dog_tag
+
 log = logging.getLogger("knm.dashboard")
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -87,6 +91,63 @@ class Api:
                     raise
                 log.warning("db locked, retrying (%d/%d)", i + 1, attempts)
                 time.sleep(wait_s * (i + 1))
+
+    def _exclusion_sql(self, alias: str = "events") -> tuple[str, list]:
+        """SQL fragment excluding analysis-excluded events (own dog etc.)."""
+        excl = sorted(exclude_tags_from_cfg(self.cfg))
+        if not excl:
+            return "", []
+        ph = ",".join("?" * len(excl))
+        return (f" AND {alias}.id NOT IN (SELECT et.event_id"
+                f" FROM event_tags et JOIN tags t ON t.id=et.tag_id"
+                f" WHERE t.name IN ({ph}))", excl)
+
+    def own_dog_threshold(self, con) -> tuple[str | None, float | None]:
+        """(tag, LAFmax threshold) above which loud events are suggested as
+        possibly the household dog. Manual config wins; otherwise derived
+        as the 10th percentile of already-tagged own-dog events (needs 5+);
+        fallback 70 dB."""
+        tag = own_dog_tag(self.cfg)
+        if not tag:
+            return None, None
+        manual = (self.cfg.get("own_dog") or {}).get("suggest_lafmax_db")
+        if manual:
+            return tag, float(manual)
+        vals = [r[0] for r in con.execute(
+            "SELECT e.lafmax FROM events e"
+            " JOIN event_tags et ON et.event_id=e.id"
+            " JOIN tags t ON t.id=et.tag_id WHERE t.name=?", (tag,))]
+        if len(vals) >= 5:
+            return tag, round(float(np.percentile(vals, 10)), 1)
+        return tag, 70.0
+
+    def own_dog_suggestions(self, days: float, limit: int = 20) -> dict:
+        con = self._db()
+        try:
+            tag, thr = self.own_dog_threshold(con)
+            if tag is None:
+                return {"tag": None}
+            t0 = time.time() - days * 86400
+            rows = [dict(r) for r in con.execute(
+                "SELECT * FROM events e WHERE e.start_utc>=? AND e.redacted=0"
+                " AND e.lafmax>=?"
+                " AND e.id NOT IN (SELECT et.event_id FROM event_tags et"
+                "   JOIN tags t ON t.id=et.tag_id WHERE t.name=?)"
+                " ORDER BY e.lafmax DESC LIMIT ?",
+                (t0, thr, tag, int(limit)))]
+            total = con.execute(
+                "SELECT COUNT(*) FROM events e WHERE e.start_utc>=?"
+                " AND e.redacted=0 AND e.lafmax>=?"
+                " AND e.id NOT IN (SELECT et.event_id FROM event_tags et"
+                "   JOIN tags t ON t.id=et.tag_id WHERE t.name=?)",
+                (t0, thr, tag)).fetchone()[0]
+            self._attach_tags(con, rows)
+        finally:
+            con.close()
+        for e in rows:
+            e["has_clip"] = bool(e["clip_path"]) and not e["redacted"]
+            e.pop("clip_path", None)
+        return {"tag": tag, "threshold": thr, "total": total, "events": rows}
 
     def _attach_tags(self, con, events: list[dict]):
         if not events:
@@ -153,9 +214,10 @@ class Api:
             intervals = [dict(r) for r in con.execute(
                 "SELECT * FROM intervals WHERE ts_utc>=? AND ts_utc<?"
                 " ORDER BY ts_utc", (t0, t1))]
+            ex_sql, ex_args = self._exclusion_sql("events")
             events = [dict(r) for r in con.execute(
                 "SELECT * FROM events WHERE start_utc>=? AND start_utc<?"
-                " ORDER BY start_utc", (t0, t1))]
+                + ex_sql + " ORDER BY start_utc", [t0, t1] + ex_args)]
             diary = [dict(r) for r in con.execute(
                 "SELECT * FROM diary WHERE ts_utc>=? AND ts_utc<?"
                 " ORDER BY ts_utc", (t0, t1))]
@@ -182,10 +244,11 @@ class Api:
                         time.localtime(now - (days - 1) * 86400)))[0]
         con = self._db()
         try:
+            ex_sql, ex_args = self._exclusion_sql("events")
             events = con.execute(
                 "SELECT start_utc, end_utc, lafmax FROM events"
-                " WHERE start_utc>=? ORDER BY start_utc", (t0,)).fetchall()
-            night_counts = {}
+                " WHERE start_utc>=?" + ex_sql + " ORDER BY start_utc",
+                [t0] + ex_args).fetchall()
         finally:
             con.close()
         # per-day aggregates + day x hour on-time matrix (local time)
@@ -314,11 +377,15 @@ class Api:
         try:
             ev = dict(con.execute("SELECT * FROM events WHERE id=?",
                                   (pick["id"],)).fetchone())
+            od_tag, od_thr = self.own_dog_threshold(con)
         finally:
             con.close()
         ev.pop("clip_path", None)
         ev.pop("label", None)
-        return {"event": ev, **counts}
+        out = {"event": ev, **counts}
+        if od_tag and od_thr is not None and ev["lafmax"] >= od_thr:
+            out["own_dog_hint"] = od_tag
+        return out
 
     def label_apply(self, event_id: int, tag: str) -> dict:
         self.tag_event(event_id, tag, None)
@@ -477,6 +544,10 @@ class Handler(BaseHTTPRequestHandler):
                 ))
             elif url.path == "/api/tags":
                 self._json(self.api.tags())
+            elif url.path == "/api/owndog/suggestions":
+                self._json(self.api.own_dog_suggestions(
+                    days=float(q.get("days", ["7"])[0]),
+                    limit=int(q.get("limit", ["20"])[0])))
             elif url.path.startswith("/clip/"):
                 self._serve_clip(int(url.path.split("/")[2]))
             else:

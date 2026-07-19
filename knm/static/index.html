@@ -125,6 +125,15 @@
     </div>
   </div>
 
+  <div class="card wide" id="odcard" style="display:none">
+    <h2>Possible own-dog events <span id="odinfo" class="dim"></span></h2>
+    <table id="odtable">
+      <thead><tr><th>#</th><th>start</th><th class="num">dur</th>
+        <th class="num">LAFmax</th><th>clip</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
   <div class="card wide">
     <h2>Diary</h2>
     <div class="row">
@@ -354,6 +363,46 @@ async function redact(id) {
   loadEvents();
 }
 
+/* ---- own-dog suggestions ---- */
+let odTag = null;
+async function loadOwnDog() {
+  const d = await j('/api/owndog/suggestions?days=7&limit=15');
+  if (!d.tag) return;                 // feature not configured
+  odTag = d.tag;
+  $('#odcard').style.display = d.total ? '' : 'none';
+  if (!d.total) return;
+  $('#odinfo').textContent =
+    `— ${d.total} untagged events ≥ ${d.threshold.toFixed(0)} dB LAFmax `
+    + `(louder than typical for the kennels at this distance)`;
+  const tb = $('#odtable tbody');
+  tb.innerHTML = '';
+  for (const e of d.events) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${e.id}</td><td>${fmtDT(e.start_utc)}</td>
+      <td class="num">${(e.end_utc-e.start_utc).toFixed(0)}s</td>
+      <td class="num">${e.lafmax.toFixed(1)}</td>
+      <td class="odclip"></td>
+      <td>
+        <button onclick="odTagEv(${e.id}, odTag)">🐶 it's ${odTag}</button>
+        <button onclick="odTagEv(${e.id}, 'bark')">kennels bark</button>
+      </td>`;
+    tb.appendChild(tr);
+    if (e.has_clip) {
+      const b = document.createElement('button');
+      b.textContent = '▶';
+      b.onclick = () => playClip(e.id, b);
+      tr.querySelector('.odclip').appendChild(b);
+    }
+  }
+}
+async function odTagEv(id, tag) {
+  await j(`/api/event/${id}/tags`, {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({add:tag})});
+  loadOwnDog(); loadEvents();
+}
+
 /* ---- diary ---- */
 async function loadDiary() {
   const d = await j('/api/day');
@@ -394,6 +443,7 @@ setInterval(() => {
   if (evOffset === 0 && !document.querySelector('#evtable audio')) loadEvents();
 }, 60000);
 loadDiary();
+loadOwnDog(); setInterval(loadOwnDog, 120000);
 </script>
 </body>
 </html>

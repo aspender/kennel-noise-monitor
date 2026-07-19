@@ -24,9 +24,17 @@ DEFAULT_POSITIVE_TAGS = ("bark", "howl")
 # data loading
 # ---------------------------------------------------------------------------
 
-def load_labelled(store, days: float, positive_tags) -> dict:
-    """Returns arrays for labelled events and counts for the rest."""
+def load_labelled(store, days: float, positive_tags,
+                  exclude_tags=()) -> dict:
+    """Returns arrays for labelled events and counts for the rest.
+
+    Events carrying an exclude tag (e.g. the household's own dog) are set
+    aside entirely: they ARE dog vocalisation acoustically, so using them
+    as negatives would poison classifier tuning, but they are not kennel
+    noise so they must not count as positives either.
+    """
     t0 = time.time() - days * 86400
+    exclude_tags = {t.strip().lower() for t in exclude_tags}
     rows = store.db.execute(
         "SELECT e.id, e.lafmax, e.bark_score, e.bark_band_ratio,"
         " GROUP_CONCAT(t.name) AS tags"
@@ -35,18 +43,21 @@ def load_labelled(store, days: float, positive_tags) -> dict:
         " LEFT JOIN tags t ON t.id=et.tag_id"
         " WHERE e.start_utc>=? AND e.redacted=0"
         " GROUP BY e.id", (t0,)).fetchall()
-    pos, neg, unlabelled = [], [], []
+    pos, neg, unlabelled, excluded = [], [], [], []
     for r in rows:
         tags = set((r[4] or "").split(",")) - {""}
         rec = {"id": r[0], "lafmax": r[1], "score": r[2], "ratio": r[3],
                "tags": sorted(tags)}
-        if not tags:
+        if tags & exclude_tags:
+            excluded.append(rec)
+        elif not tags:
             unlabelled.append(rec)
         elif tags & set(positive_tags):
             pos.append(rec)
         else:
             neg.append(rec)
-    return {"positive": pos, "negative": neg, "unlabelled": unlabelled}
+    return {"positive": pos, "negative": neg, "unlabelled": unlabelled,
+            "excluded": excluded}
 
 
 # ---------------------------------------------------------------------------
@@ -149,18 +160,21 @@ def hist_text(values, lo=0.0, hi=1.0, bins=20, width=40) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def analyse(store, days: float,
-            positive_tags=DEFAULT_POSITIVE_TAGS) -> dict:
-    data = load_labelled(store, days, positive_tags)
+            positive_tags=DEFAULT_POSITIVE_TAGS,
+            exclude_tags=()) -> dict:
+    data = load_labelled(store, days, positive_tags, exclude_tags)
     pos, neg, unl = data["positive"], data["negative"], data["unlabelled"]
     pos_s = [e["score"] for e in pos if e["score"] is not None]
     neg_s = [e["score"] for e in neg if e["score"] is not None]
     res = {
         "days": days,
         "positive_tags": list(positive_tags),
+        "exclude_tags": sorted({t.strip().lower() for t in exclude_tags}),
         "counts": {
             "labelled_positive": len(pos),
             "labelled_negative": len(neg),
             "unlabelled": len(unl),
+            "excluded": len(data["excluded"]),
             "positive_with_score": len(pos_s),
             "negative_with_score": len(neg_s),
         },
@@ -199,7 +213,10 @@ def format_report(res: dict) -> str:
     L.append(f"labelled: {c['labelled_positive']} dog "
              f"({'/'.join(res['positive_tags'])}), "
              f"{c['labelled_negative']} non-dog, "
-             f"{c['unlabelled']} unlabelled")
+             f"{c['unlabelled']} unlabelled"
+             + (f", {c['excluded']} excluded"
+                f" ({'/'.join(res['exclude_tags'])} — own dog, set aside"
+                " from both classes)" if c.get("excluded") else ""))
     if c["labelled_positive"] + c["labelled_negative"] < 30:
         L.append("⚠ fewer than 30 labelled events — treat everything below"
                  " as provisional; keep labelling (the /label game).")

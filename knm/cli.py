@@ -319,15 +319,37 @@ def cmd_weather(args, cfg):
     store.close()
 
 
+def cmd_report(args, cfg):
+    from .report import generate
+
+    from .util import exclude_tags_from_cfg
+
+    store = get_store(cfg)
+    try:
+        out = generate(store, args.out, days=args.days,
+                       date_from=getattr(args, "frm", None),
+                       date_to=args.to,
+                       bark_threshold=args.bark_threshold
+                       if args.bark_threshold is not None
+                       else cfg.get("classifier", {}).get("threshold", 0.4),
+                       exclude_tags=exclude_tags_from_cfg(cfg))
+    finally:
+        store.close()
+    print(f"report written to {out}")
+    print("open in a browser and use Print → Save as PDF for a fixed copy")
+
+
 def cmd_tune(args, cfg):
     from .tune import analyse, format_report
+    from .util import exclude_tags_from_cfg
 
     store = get_store(cfg)
     try:
         res = analyse(store, days=args.days,
                       positive_tags=tuple(
                           t.strip().lower()
-                          for t in args.positive_tags.split(",") if t.strip()))
+                          for t in args.positive_tags.split(",") if t.strip()),
+                      exclude_tags=exclude_tags_from_cfg(cfg))
     finally:
         store.close()
     print(format_report(res))
@@ -352,13 +374,15 @@ def cmd_fetch_model(args, cfg):
 
 def cmd_classify(args, cfg):
     from .classify import ClassifierUnavailable, classify_events
+    from .util import exclude_tags_from_cfg
 
     store = get_store(cfg)
     try:
         res = classify_events(
             store, cfg.get("classifier", {}), days=args.days,
             threshold=args.threshold, auto_tag=args.auto_tag,
-            rescore=args.rescore)
+            rescore=args.rescore,
+            exclude_tags=exclude_tags_from_cfg(cfg))
     except ClassifierUnavailable as e:
         print(f"classifier unavailable: {e}")
         sys.exit(1)
@@ -492,6 +516,16 @@ def main(argv=None):
 
     sub.add_parser("fetch-model")
 
+    prp = sub.add_parser("report")
+    prp.add_argument("--out", default="kennel-noise-report.html")
+    prp.add_argument("--days", type=float, default=7,
+                     help="report on the last N days (default 7)")
+    prp.add_argument("--from", dest="frm", default=None,
+                     help="YYYY-MM-DD (overrides --days)")
+    prp.add_argument("--to", default=None, help="YYYY-MM-DD (inclusive)")
+    prp.add_argument("--bark-threshold", type=float, default=None,
+                     help="classifier threshold (default from config)")
+
     pt = sub.add_parser("tune")
     pt.add_argument("--days", type=float, default=30)
     pt.add_argument("--positive-tags", default="bark,howl",
@@ -543,6 +577,7 @@ def main(argv=None):
         "classify": cmd_classify,
         "fetch-model": cmd_fetch_model,
         "tune": cmd_tune,
+        "report": cmd_report,
     }[args.cmd](args, cfg)
 
 

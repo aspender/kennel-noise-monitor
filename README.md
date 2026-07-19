@@ -215,10 +215,51 @@ launchd/        run-at-boot template
 config.example.yaml
 ```
 
+## Household dog (Luna)
+
+Your own dog's barks are picked up too — typically much louder than the
+kennels because she's nearer the mic. Configure:
+
+```yaml
+own_dog:
+  tag: luna
+  suggest_lafmax_db: null   # auto: 10th percentile of luna-tagged events
+```
+
+Then: events tagged `luna` are **excluded from all kennel-noise
+analysis** — the report (with the exclusion stated explicitly, which
+strengthens credibility), `knm tune` (set aside from both classes: she's
+acoustically a bark, so counting her as a negative would poison the
+classifier tuning), dashboard day/heat-map aggregates, and
+`classify --auto-tag` (never tags her events as `bark`). The dashboard
+shows a "Possible own-dog events" card listing unusually loud untagged
+events with one-tap "it's luna" / "kennels bark" buttons, and the
+labelling game flags suspiciously loud clips with a hint. The suggestion
+threshold derives automatically from events you've already tagged.
+
+## Analysis & reporting
+
+```bash
+knm tune --days 30              # compare bark_score / band ratio against
+                                # human tags; recommends thresholds
+knm report --days 7 --out report.html
+knm report --from 2026-07-01 --to 2026-07-14 --out fortnight.html
+```
+
+`knm report` writes a self-contained HTML evidence document (open in a
+browser, Print → Save as PDF): instrumentation & calibration history,
+daily summaries with SVG charts (daily on-time; mean on-time by hour vs
+the ProPG 10 min/hour indicator), assessment by ProPG period
+(day/evening/night backgrounds, on-time-corrected bark levels and
+exceedance over LA90 with the DVL character-penalty worksheet), night
+LAFmax counts vs the WHO-based 55/60 dB criteria, diary entries
+correlated with measured events (±10 min), and an appendix of the 25
+loudest events with clip SHA-256 hashes. Every report carries an
+up-front statement that the chain is not Class 1 and the document is
+indicative evidence, not a compliant assessment.
+
 ## Roadmap
 
-Remaining from the requirements spec: DVL assessment worksheet (ProPG
-Method 1 with character penalties), evidence report generator (PDF), and
-Phase 5 hardening (30-day soak, Class 1 side-by-side validation). See
-`kennel-noise-monitor-requirements.md` (kept alongside this repo) for the
-full specification and the ProPG criteria the outputs map to.
+Remaining: Phase 5 hardening (30-day soak, Class 1 side-by-side
+validation). See `kennel-noise-monitor-requirements.md` (kept alongside
+this repo) for the full specification.

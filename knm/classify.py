@@ -177,7 +177,9 @@ class YamnetClassifier:
 
 def classify_events(store, cfg: dict | None, days: float,
                     threshold: float | None = None, auto_tag: bool = False,
-                    rescore: bool = False, scorer=None) -> dict:
+                    rescore: bool = False, scorer=None,
+                    exclude_tags=()) -> dict:
+    exclude_tags = {t.strip().lower() for t in exclude_tags}
     """Score unscored events with clips. `scorer(x, fs) -> float` may be
     injected (tests); otherwise a YamnetClassifier is built from config."""
     c = {**DEFAULTS, **(cfg or {})}
@@ -205,6 +207,9 @@ def classify_events(store, cfg: dict | None, days: float,
         store.set_bark_score(eid, round(score, 3))
         done += 1
         if auto_tag and score >= thr:
+            # never auto-tag 'bark' onto excluded events (e.g. own dog)
+            if exclude_tags and set(store.event_tags(eid)) & exclude_tags:
+                continue
             store.tag_event(eid, "bark")
             tagged += 1
     return {"scored": done, "auto_tagged": tagged, "failed": failed,

@@ -55,6 +55,18 @@ clips_retention_days: 365
 bands:
   enabled: true
 
+# Household dog: events tagged with this tag are excluded from ALL
+# kennel-noise analysis (report, tune, dashboard aggregates), and loud
+# untagged events are suggested as possibly this dog.
+own_dog:
+  tag: luna
+  # LAFmax at/above which untagged events are suggested; null = derive
+  # from already-tagged events (10th percentile, needs 5+), fallback 70 dB
+  suggest_lafmax_db: null
+
+# Additional tags to exclude from analysis (own_dog.tag is always excluded)
+exclude_tags: []
+
 # Offline clip classification (knm classify) — see README for model download
 classifier:
   model_path: ~/.knm/models/yamnet.tflite
