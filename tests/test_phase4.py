@@ -168,6 +168,65 @@ def _mk_event_with_clip(store, sid, tmp_path, name, start, loud):
     return eid
 
 
+def test_group_indices_from_class_map(tmp_path):
+    from knm.classify import YamnetClassifier
+
+    cmap = tmp_path / "gm.csv"
+    cmap.write_text(
+        "index,mid,display_name\n"
+        "70,/m/05tny_,Bark\n"
+        "106,/m/015p6,Bird\n"
+        "329,/m/0k5j,Aircraft\n"
+        "277,/m/03m9d0z,Wind\n"
+        "283,/m/06mb1,Rain\n"
+        "301,/m/0k4j,Car\n"
+        "0,/m/09x0r,Speech\n"
+    )
+    gi = YamnetClassifier._group_indices(cmap)
+    assert gi["dog"] == [70]
+    assert gi["bird"] == [106]
+    assert gi["aircraft"] == [329]
+    assert gi["wind"] == [277]
+    assert gi["rain"] == [283]
+    assert gi["vehicle"] == [301]
+    assert gi["human"] == [0]
+
+
+def test_classify_with_dict_scorer_cotags_and_peak(tmp_path):
+    """Full-analysis scorer: co-tags applied, peak attribution stored."""
+    from knm.classify import classify_events
+
+    store = Store(tmp_path / "ca.sqlite")
+    sid = store.start_session("p")
+    now = time.time()
+    e1 = _mk_event_with_clip(store, sid, tmp_path, "a", now - 100, True)
+    e2 = _mk_event_with_clip(store, sid, tmp_path, "b", now - 50, False)
+
+    def analyzer(x, fs):
+        loud = float(np.max(np.abs(x))) > 0.1
+        if loud:  # bark with a plane over the top
+            return {"bark": 0.8,
+                    "groups": {"dog": 0.8, "aircraft": 0.7, "bird": 0.2},
+                    "peak_class": "aircraft", "peak_class_score": 0.7}
+        return {"bark": 0.1, "groups": {"dog": 0.1, "bird": 0.9},
+                "peak_class": "bird", "peak_class_score": 0.9}
+
+    res = classify_events(store, {}, days=1, threshold=0.4, auto_tag=True,
+                          scorer=analyzer)
+    assert res["scored"] == 2
+    assert res["co_tagged"] >= 2
+    row = store.db.execute(
+        "SELECT bark_score, peak_class, peak_class_score, class_scores"
+        " FROM events WHERE id=?", (e1,)).fetchone()
+    assert row[0] == 0.8 and row[1] == "aircraft" and row[2] == 0.7
+    assert "aircraft" in row[3]
+    # e1: bark auto-tag + aircraft co-tag (bird at 0.2 below cotag thr)
+    assert store.event_tags(e1) == ["aircraft", "bark"]
+    # e2: bird co-tag only, no bark
+    assert store.event_tags(e2) == ["bird"]
+    store.close()
+
+
 def test_classify_events_with_stub(tmp_path):
     store = Store(tmp_path / "c.sqlite")
     sid = store.start_session("p")

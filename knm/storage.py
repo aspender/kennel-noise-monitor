@@ -153,6 +153,9 @@ class Store:
         self._seed_tags_and_migrate_labels()
         self._ensure_column("events", "bark_band_ratio", "REAL")
         self._ensure_column("events", "bark_score", "REAL")
+        self._ensure_column("events", "class_scores", "TEXT")
+        self._ensure_column("events", "peak_class", "TEXT")
+        self._ensure_column("events", "peak_class_score", "REAL")
 
     def _ensure_column(self, table: str, column: str, decl: str):
         cols = [r[1] for r in self.db.execute(f"PRAGMA table_info({table})")]
@@ -327,6 +330,15 @@ class Store:
     def set_bark_score(self, event_id: int, score: float):
         self.db.execute("UPDATE events SET bark_score=? WHERE id=?",
                         (score, event_id))
+        self.db.commit()
+
+    def set_event_analysis(self, event_id: int, class_scores_json: str,
+                           peak_class: str | None,
+                           peak_class_score: float | None):
+        self.db.execute(
+            "UPDATE events SET class_scores=?, peak_class=?,"
+            " peak_class_score=? WHERE id=?",
+            (class_scores_json, peak_class, peak_class_score, event_id))
         self.db.commit()
 
     def attach_clip(self, event_ids: list[int], path: str,

@@ -45,6 +45,44 @@ BARK_CLASS_NAMES = {
     "canidae, dogs, wolves",
 }
 
+# Other sound groups scored alongside barking (exact AudioSet names).
+# Used for (a) co-tagging events so "bark + aircraft" is visible, and
+# (b) attributing the *loudest moment* of a clip to a source so that
+# LAFmax-based claims can be made conservatively.
+CLASS_GROUPS: dict[str, set[str]] = {
+    "dog": BARK_CLASS_NAMES,
+    "bird": {
+        "bird", "bird vocalization, bird call, bird song", "chirp, tweet",
+        "squawk", "pigeon, dove", "coo", "crow", "caw", "owl", "hoot",
+        "bird flight, flapping wings", "chicken, rooster", "fowl",
+        "duck", "quack", "goose", "honk",
+    },
+    "aircraft": {
+        "aircraft", "aircraft engine", "jet engine",
+        "propeller, airscrew", "helicopter",
+        "fixed-wing aircraft, airplane",
+    },
+    "wind": {"wind", "rustling leaves", "wind noise (microphone)"},
+    "vehicle": {
+        "vehicle", "car", "motor vehicle (road)", "truck", "bus",
+        "motorcycle", "traffic noise, roadway noise", "car passing by",
+        "engine", "train", "rail transport",
+        "lawn mower", "chainsaw",
+    },
+    "human": {
+        "speech", "conversation", "shout", "yell", "laughter",
+        "child speech, kid speaking", "children playing",
+        "children shouting", "crying, sobbing",
+    },
+    "rain": {"rain", "raindrop", "rain on surface", "thunder",
+             "thunderstorm"},
+}
+
+# group -> tag applied when the group's score clears the co-tag threshold
+# ('dog' is handled by the bark threshold; 'human' maps to existing tag)
+COTAG_NAMES = {"bird": "bird", "aircraft": "aircraft", "wind": "wind",
+               "vehicle": "vehicle", "human": "person", "rain": "rain"}
+
 
 class ClassifierUnavailable(RuntimeError):
     pass
@@ -127,6 +165,8 @@ class YamnetClassifier:
     """Scores audio for dog vocalisation. score() returns max frame score
     summed over bark-related classes, in [0, 1]."""
 
+    PEAK_MIN_SCORE = 0.2  # below this the peak frame is 'uncertain' (None)
+
     def __init__(self, cfg: dict | None = None):
         c = {**DEFAULTS, **(cfg or {})}
         model = Path(str(c["model_path"])).expanduser()
@@ -139,40 +179,69 @@ class YamnetClassifier:
         self.interp.allocate_tensors()
         self._in = self.interp.get_input_details()[0]
         self._out = self.interp.get_output_details()[0]
-        self.bark_idx = self._bark_indices(cmap)
+        self.group_idx = self._group_indices(cmap)
+        self.bark_idx = self.group_idx["dog"]
         if not self.bark_idx:
             raise ClassifierUnavailable("no dog-related classes in class map")
 
     @staticmethod
     def _bark_indices(cmap: Path) -> list[int]:
-        idx = []
+        return YamnetClassifier._group_indices(cmap)["dog"]
+
+    @staticmethod
+    def _group_indices(cmap: Path) -> dict[str, list[int]]:
+        idx: dict[str, list[int]] = {g: [] for g in CLASS_GROUPS}
         with open(cmap, newline="") as f:
             for row in csv.DictReader(f):
                 name = row.get("display_name", "").strip().lower()
-                if name in BARK_CLASS_NAMES:
-                    idx.append(int(row["index"]))
+                for g, names in CLASS_GROUPS.items():
+                    if name in names:
+                        idx[g].append(int(row["index"]))
         return idx
 
-    def _score_frame(self, frame: np.ndarray) -> float:
+    def _frame_scores(self, frame: np.ndarray) -> dict[str, float]:
         self.interp.set_tensor(
             self._in["index"], frame.reshape(self._in["shape"]))
         self.interp.invoke()
         scores = self.interp.get_tensor(self._out["index"]).flatten()
-        return float(np.clip(np.sum(scores[self.bark_idx]), 0.0, 1.0))
+        return {g: float(np.clip(np.sum(scores[ix]), 0.0, 1.0))
+                for g, ix in self.group_idx.items() if ix}
 
-    def score(self, x: np.ndarray, fs: int) -> float:
+    def _prep(self, x: np.ndarray, fs: int) -> np.ndarray:
         x16 = resample_to_16k(np.asarray(x, dtype=np.float64), fs)
-        # normalise quiet clips so the model sees a sensible level
         peak = float(np.max(np.abs(x16))) or 1.0
-        if peak < 0.05:
+        if peak < 0.05:  # normalise quiet clips
             x16 = x16 * (0.5 / peak)
         if len(x16) < FRAME_SAMPLES:
             x16 = np.pad(x16, (0, FRAME_SAMPLES - len(x16)))
-        best = 0.0
+        return x16
+
+    def analyze(self, x: np.ndarray, fs: int) -> dict:
+        """Full analysis: per-group max scores over all frames, plus the
+        source attribution of the loudest frame (which is what drives the
+        event's LAFmax)."""
+        x16 = self._prep(x, fs)
+        best: dict[str, float] = {}
+        loudest_rms, loudest_scores = -1.0, None
         for start in range(0, len(x16) - FRAME_SAMPLES + 1, HOP_SAMPLES):
-            best = max(best, self._score_frame(
-                x16[start:start + FRAME_SAMPLES]))
-        return best
+            frame = x16[start:start + FRAME_SAMPLES]
+            fscores = self._frame_scores(frame)
+            for g, s in fscores.items():
+                best[g] = max(best.get(g, 0.0), s)
+            rms = float(np.sqrt(np.mean(frame * frame)))
+            if rms > loudest_rms:
+                loudest_rms, loudest_scores = rms, fscores
+        peak_class, peak_score = None, None
+        if loudest_scores:
+            g = max(loudest_scores, key=loudest_scores.get)
+            if loudest_scores[g] >= self.PEAK_MIN_SCORE:
+                peak_class, peak_score = g, round(loudest_scores[g], 3)
+        return {"bark": best.get("dog", 0.0),
+                "groups": {g: round(s, 3) for g, s in best.items()},
+                "peak_class": peak_class, "peak_class_score": peak_score}
+
+    def score(self, x: np.ndarray, fs: int) -> float:
+        return self.analyze(x, fs)["bark"]
 
 
 def classify_events(store, cfg: dict | None, days: float,
@@ -182,12 +251,16 @@ def classify_events(store, cfg: dict | None, days: float,
     exclude_tags = {t.strip().lower() for t in exclude_tags}
     """Score unscored events with clips. `scorer(x, fs) -> float` may be
     injected (tests); otherwise a YamnetClassifier is built from config."""
+    import json as _json
+    import time as _t
+
     c = {**DEFAULTS, **(cfg or {})}
     thr = threshold if threshold is not None else float(c["threshold"])
+    cotag_thr = float(c.get("cotag_threshold", 0.5))
+    cotag_enabled = bool(c.get("cotag", True))
     if scorer is None:
         clf = YamnetClassifier(cfg)
-        scorer = clf.score
-    import time as _t
+        scorer = clf.analyze
 
     t0 = _t.time() - days * 86400
     q = ("SELECT id, clip_path FROM events WHERE start_utc>=? AND"
@@ -195,7 +268,7 @@ def classify_events(store, cfg: dict | None, days: float,
     if not rescore:
         q += " AND bark_score IS NULL"
     rows = store.db.execute(q, (t0,)).fetchall()
-    done, tagged, failed = 0, 0, 0
+    done, tagged, cotagged, failed = 0, 0, 0, 0
     for eid, clip in rows:
         try:
             x, fs = audioio.read_audio(clip)
@@ -203,7 +276,22 @@ def classify_events(store, cfg: dict | None, days: float,
             log.warning("event %d: cannot read clip (%s)", eid, e)
             failed += 1
             continue
-        score = scorer(x, fs)
+        result = scorer(x, fs)
+        # scorer may return a bare bark score (tests/simple scorers) or
+        # the full analysis dict
+        if isinstance(result, dict):
+            score = float(result["bark"])
+            store.set_event_analysis(
+                eid, _json.dumps(result.get("groups", {})),
+                result.get("peak_class"), result.get("peak_class_score"))
+            if cotag_enabled:
+                for g, s in (result.get("groups") or {}).items():
+                    tag = COTAG_NAMES.get(g)
+                    if tag and s >= cotag_thr:
+                        store.tag_event(eid, tag)
+                        cotagged += 1
+        else:
+            score = float(result)
         store.set_bark_score(eid, round(score, 3))
         done += 1
         if auto_tag and score >= thr:
@@ -212,5 +300,5 @@ def classify_events(store, cfg: dict | None, days: float,
                 continue
             store.tag_event(eid, "bark")
             tagged += 1
-    return {"scored": done, "auto_tagged": tagged, "failed": failed,
-            "threshold": thr}
+    return {"scored": done, "auto_tagged": tagged, "co_tagged": cotagged,
+            "failed": failed, "threshold": thr}

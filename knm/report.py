@@ -166,6 +166,7 @@ def gather(store, t_from: float, t_to: float,
         daily[day_cursor.strftime("%Y-%m-%d")] = {
             "events": 0, "barks": 0, "on_time_s": 0.0,
             "max_lafmax": None, "night_55": 0, "night_60": 0,
+            "night_peak_other": 0,
             "on_time_by_hour": [0.0] * 24,
         }
         day_cursor += timedelta(days=1)
@@ -182,11 +183,20 @@ def gather(store, t_from: float, t_to: float,
             else max(d["max_lafmax"], e["lafmax"])
         lt = _local(e["start_utc"])
         d["on_time_by_hour"][lt.tm_hour] += e["duration"]
-        if e["period"] == "night":
-            if e["lafmax"] >= 55.0:
+        if e["period"] == "night" and e["lafmax"] >= 55.0:
+            # conservative: only count the event against the WHO-style
+            # night criterion if its loudest moment was attributed to dog
+            # vocalisation (or attribution is unavailable AND the event
+            # was human-verified as barking)
+            peak = e.get("peak_class")
+            peak_is_dog = (peak == "dog"
+                           or (peak is None and e["bark_basis"] == "tagged"))
+            if peak_is_dog:
                 d["night_55"] += 1
-            if e["lafmax"] >= 60.0:
-                d["night_60"] += 1
+                if e["lafmax"] >= 60.0:
+                    d["night_60"] += 1
+            else:
+                d["night_peak_other"] += 1
 
     # period assessment
     periods = {}
@@ -651,6 +661,16 @@ def render_html(d: dict) -> str:
           f"<td class='n'>{s['night_55']}</td>"
           f"<td class='n'>{s['night_60']}</td></tr>")
     a("</table>")
+    n_peak_other = sum(s["night_peak_other"] for s in d["daily"].values())
+    a("<p class='small'>Night ≥55/≥60 dB counts are conservative: an "
+      "event is only counted if the loudest moment of its recording was "
+      "attributed to dog vocalisation by audio classification (or the "
+      "event was verified by a listener). ")
+    if n_peak_other:
+        a(f"{n_peak_other} loud night event(s) containing barking were "
+          f"NOT counted because their peak was attributed to another "
+          f"source (e.g. aircraft, birdsong, wind).")
+    a("</p>")
     a(_svg_bars([(date[5:], s["on_time_s"] / 60)
                  for date, s in sorted(d["daily"].items())],
                 unit="m", title="Daily barking on-time (minutes)"))
@@ -723,14 +743,28 @@ def render_html(d: dict) -> str:
     a("<h2>5. Audio evidence appendix (25 loudest dog events)</h2>")
     a("<table><tr><th>Event</th><th>Start</th><th class='n'>Dur s</th>"
       "<th class='n'>LAFmax</th><th class='n'>LAeq</th><th>Basis</th>"
+      "<th>Peak sound</th><th>Also present</th>"
       "<th>Clip SHA-256</th></tr>")
     for e in d["top_events"]:
         sha = e.get("clip_sha256")
+        peak = e.get("peak_class")
+        peak_cell = "—" if not peak else (
+            "dog" if peak == "dog"
+            else f"<span class='exceed'>{html.escape(peak)}</span>")
+        others = [t for t in e.get("tags", [])
+                  if t not in ("bark", "howl")]
         a(f"<tr><td>#{e['id']}</td><td>{_fmt_dt(e['start_utc'])}</td>"
           f"<td class='n'>{e['duration']:.0f}</td>{_td(e['lafmax'])}"
           f"{_td(e['laeq'])}<td>{e['bark_basis']}</td>"
+          f"<td>{peak_cell}</td>"
+          f"<td class='small'>{html.escape(', '.join(others)) or ''}</td>"
           f"<td class='small'>{(sha or '—')[:32]}</td></tr>")
     a("</table>")
+    a("<p class='small'>'Peak sound' is the audio classifier's attribution "
+      "of the loudest moment in the clip; where this is not dog "
+      "vocalisation (marked red), the LAFmax figure should not be read as "
+      "the level of barking, though barking is present in the recording. "
+      "'Also present' lists other sound sources tagged in the event.</p>")
     a("<p class='small'>Clip files and full hashes are retained in the "
       "monitoring database and can be produced on request. Hashes were "
       "computed at the moment of capture.</p>")

@@ -72,6 +72,10 @@ classifier:
   model_path: ~/.knm/models/yamnet.tflite
   class_map_path: ~/.knm/models/yamnet_class_map.csv
   threshold: 0.4
+  # co-tagging: also tag events with other detected sources
+  # (bird/aircraft/wind/vehicle/person/rain) at/above this score
+  cotag: true
+  cotag_threshold: 0.5
 
 # Rolling raw-audio ring buffer (for retrospective clip extraction)
 ring:

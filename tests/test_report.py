@@ -57,6 +57,14 @@ def seed(store, sid, day1, day2):
     event(_mk_ts(day1, 23, 40), 10, 57.0, 50.0, tag="bark")
     event(_mk_ts(day2, 1, 30), 12, 63.0, 55.0, tag="bark")
     event(_mk_ts(day2, 1, 45), 5, 45.0, 40.0, tag="bark")
+    # loud night event whose PEAK is an aircraft (barking also present):
+    # must not count toward the night >=55 criterion
+    plane = event(_mk_ts(day2, 3, 0), 15, 66.0, 58.0, tag="bark")
+    store.db.execute(
+        "UPDATE events SET peak_class='aircraft', peak_class_score=0.8,"
+        " class_scores='{\"dog\": 0.6, \"aircraft\": 0.8}' WHERE id=?",
+        (plane,))
+    store.tag_event(plane, "aircraft")
 
     store.add_diary("Woken up", _mk_ts(day2, 1, 32))
     store.add_diary("quiet spell", _mk_ts(day1, 15, 0))
@@ -80,17 +88,19 @@ def test_gather_and_render(tmp_path):
     t_to = _mk_ts(day2, 23)
     d = report.gather(store, t_from, t_to, bark_threshold=0.4)
 
-    assert d["events_total"] == 9
-    # barks: 3 day-tagged + 1 classifier + 3 night-tagged = 7
-    assert d["barks_total"] == 7
-    assert d["bark_basis_counts"]["tagged"] == 6
+    assert d["events_total"] == 10
+    # barks: 3 day-tagged + 1 classifier + 4 night-tagged = 8
+    assert d["barks_total"] == 8
+    assert d["bark_basis_counts"]["tagged"] == 7
     assert d["bark_basis_counts"]["classifier"] == 1
 
     s1 = d["daily"][day1]
     assert s1["barks"] == 5           # 4 daytime + 1 pre-midnight night bark
     assert s1["night_55"] == 1 and s1["night_60"] == 0
     s2 = d["daily"][day2]
+    # the 66 dB aircraft-peak event is NOT counted despite containing barks
     assert s2["night_55"] == 1 and s2["night_60"] == 1
+    assert s2["night_peak_other"] == 1
 
     day_p = d["periods"]["day"]
     assert day_p["valid_intervals"] == 4          # excluded + none incomplete
@@ -106,7 +116,9 @@ def test_gather_and_render(tmp_path):
 
     night_p = d["periods"]["night"]
     assert night_p["valid_intervals"] == 2        # incomplete one dropped
-    assert night_p["bark_events"] == 3
+    # 4 incl. the aircraft-peak event: barking is genuinely present, so it
+    # still counts toward on-time/LAeq — only LAFmax claims are gated
+    assert night_p["bark_events"] == 4
     assert abs(night_p["background_la90"] - 19.5) < 0.6
 
     # diary correlation: "Woken up" matches the 01:30 loud bark
@@ -136,6 +148,10 @@ def test_gather_and_render(tmp_path):
     assert "not an\nIEC 61672 Class 1" in html_text.replace(
         "not an IEC 61672 Class 1", "not an\nIEC 61672 Class 1")
     assert "Woken up" in html_text
+    # peak attribution surfaced: appendix column + conservative-count note
+    assert "Peak sound" in html_text
+    assert "aircraft" in html_text
+    assert "NOT counted" in html_text
     assert "Summary in plain language" in html_text
     assert "sum-strong" in html_text
     assert "not a formal" in html_text.replace("not a formal\n", "not a formal ")

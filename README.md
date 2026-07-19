@@ -174,6 +174,19 @@ to `~/.knm/models/yamnet_class_map.csv`.
 
 Classification is offline, never in the capture path.
 
+**Co-tagging & peak attribution**: alongside the bark score, each clip
+is scored for other sources (bird, aircraft, wind, vehicle, person,
+rain); sources above `classifier.cotag_threshold` are added as tags, so
+"bark + aircraft" events are visible and filterable. The classifier also
+attributes the *loudest frame* of each clip to a source
+(`events.peak_class`). This drives conservatism where it matters: the
+report's night ≥55/≥60 dB counts only include events whose loudest
+moment was attributed to dog vocalisation (or verified by a listener),
+and the loudest-events appendix flags in red any event whose peak was
+another source — pre-empting the "that was actually a plane" rebuttal.
+On-time and LAeq figures still include such events, since barking is
+genuinely present in them.
+
 **Tuning workflow:** hand-tag a few dozen real events in the dashboard
 (bark / person / vehicle / …), run `knm classify`, then compare
 `bark_score` and `bark_band_ratio` against your tags (`knm export`).
