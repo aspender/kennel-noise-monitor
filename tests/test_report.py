@@ -116,6 +116,18 @@ def test_gather_and_render(tmp_path):
     quiet = [x for x in d["diary"] if x["text"] == "quiet spell"][0]
     assert quiet["matched_events"] == []
 
+    # plain-language summary: seeded data has night barking well above
+    # background and night events >=55 dB on both days -> strong
+    s = d["summary"]
+    assert s["level"] == "strong"
+    assert "strongly indicate" in s["headline"]
+    assert any("night" in r for r in s["reasons"])
+    assert any("waking" in r for r in s["reasons"])
+    # diary corroboration reason present ("Woken up" matched a night event)
+    assert any("independently measured" in r for r in s["reasons"])
+    # short period -> caveat
+    assert any("days" in c for c in s["caveats"])
+
     # render + write
     out = report.generate(store, tmp_path / "report.html",
                           date_from=day1, date_to=day2)
@@ -124,7 +136,17 @@ def test_gather_and_render(tmp_path):
     assert "not an\nIEC 61672 Class 1" in html_text.replace(
         "not an IEC 61672 Class 1", "not an\nIEC 61672 Class 1")
     assert "Woken up" in html_text
+    assert "Summary in plain language" in html_text
+    assert "sum-strong" in html_text
+    assert "not a formal" in html_text.replace("not a formal\n", "not a formal ")
     assert "<svg" in html_text
+    # heat-map present: one cell per day-hour, with tooltips and legend
+    assert "heat-map" in html_text
+    n_days = len(d["daily"])
+    assert html_text.count("<title>") >= n_days * 24
+    assert "ProPG indicator" in html_text
+    # the 10:00 hour on day1 had 60 s of barking -> a "1"-minute cell exists
+    assert f"{day1} 10:00" in html_text
     assert "garden-boundary" in html_text
     assert day1 in html_text and day2 in html_text
     assert "ProPG" in html_text
@@ -138,4 +160,48 @@ def test_report_empty_period(tmp_path):
     text = Path(out).read_text()
     assert "Kennel Noise Monitoring Report" in text
     assert "No diary entries" in text
+    assert "No significant kennel noise" in text  # minimal-level summary
     store.close()
+
+
+def test_summary_levels():
+    """Verdict scales sensibly with the data."""
+    def base(periods=None, daily=None, barks=1):
+        return {
+            "t_from": 0.0, "t_to": 10 * 86400,
+            "periods": periods or {
+                p: {"exceedance": None, "on_time_min_per_hr": 0.5,
+                    "target": report.PERIOD_TARGET[p]}
+                for p in ("day", "evening", "night")},
+            "daily": daily or {"2026-07-01": {"night_55": 0, "night_60": 0}},
+            "diary": [], "barks_total": barks,
+            "intervals_total": 100, "intervals_valid": 90,
+            "bark_basis_counts": {"unclassified": 0},
+        }
+
+    quiet = report.summarise(base())
+    assert quiet["level"] == "present"
+
+    none = report.summarise(base(barks=0))
+    assert none["level"] in ("minimal", "present")
+
+    # daytime exceedance just above target with min penalty -> likely
+    p = {pp: {"exceedance": None, "on_time_min_per_hr": 1.0,
+              "target": report.PERIOD_TARGET[pp]}
+         for pp in ("day", "evening", "night")}
+    p["day"]["exceedance"] = 4.0   # +3 penalty => 7 > target 5
+    likely = report.summarise(base(periods=p))
+    assert likely["level"] == "likely"
+
+    # heavy on-time -> strong
+    p2 = {pp: {"exceedance": None, "on_time_min_per_hr": 12.0,
+               "target": report.PERIOD_TARGET[pp]}
+          for pp in ("day", "evening", "night")}
+    strong = report.summarise(base(periods=p2))
+    assert strong["level"] == "strong"
+
+    # regular loud nights -> strong
+    d2 = {f"2026-07-{i:02d}": {"night_55": 4, "night_60": 1}
+          for i in range(1, 8)}
+    strong2 = report.summarise(base(daily=d2))
+    assert strong2["level"] == "strong"

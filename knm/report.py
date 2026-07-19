@@ -222,7 +222,7 @@ def gather(store, t_from: float, t_to: float,
 
     n_class = sum(1 for e in events if e["bark_basis"] == "classifier")
     n_unclass = sum(1 for e in events if e["bark_basis"] == "unclassified")
-    return {
+    out = {
         "generated_utc": time.time(),
         "version": __version__,
         "t_from": t_from, "t_to": t_to,
@@ -256,6 +256,8 @@ def gather(store, t_from: float, t_to: float,
                              reverse=True)[:25],
         "intervals": intervals,
     }
+    out["summary"] = summarise(out)
+    return out
 
 
 def _dict_rows(db, sql, args):
@@ -269,38 +271,235 @@ def _dict_rows(db, sql, args):
 # SVG charts (no JS — the document must be self-contained and printable)
 # ---------------------------------------------------------------------------
 
-def _svg_bars(pairs, width=700, height=200, unit="", color="#2c6fb0",
+def _figure(caption: str, svg: str) -> str:
+    return (f"<figure class='chart'><figcaption>{html.escape(caption)}"
+            f"</figcaption>{svg}</figure>")
+
+
+def _svg_bars(pairs, width=700, height=190, unit="", color="#2c6fb0",
               title="") -> str:
     if not pairs:
         return ""
     n = len(pairs)
     vmax = max(v for _, v in pairs) or 1.0
     bw = width / n
-    parts = [f'<svg viewBox="0 0 {width} {height + 40}" '
-             f'xmlns="http://www.w3.org/2000/svg" role="img">']
-    if title:
-        parts.append(f'<text x="0" y="12" font-size="12" fill="#333">'
-                     f'{html.escape(title)}</text>')
+    top = 16           # headroom for value labels above the tallest bar
+    label_area = 46    # room below the axis for rotated tick labels
+    plot_h = height - top
+    total_h = height + label_area
+    parts = [f'<svg viewBox="0 0 {width} {total_h}" '
+             f'xmlns="http://www.w3.org/2000/svg" role="img" '
+             f'preserveAspectRatio="xMidYMid meet">']
     for i, (label, v) in enumerate(pairs):
-        h = (height - 20) * v / vmax
+        h = plot_h * v / vmax
         x = i * bw
         parts.append(
-            f'<rect x="{x + 1:.1f}" y="{20 + (height - 20) - h:.1f}" '
+            f'<rect x="{x + 1:.1f}" y="{top + plot_h - h:.1f}" '
             f'width="{bw - 2:.1f}" height="{h:.1f}" fill="{color}"/>')
         if v > 0:
             parts.append(
-                f'<text x="{x + bw / 2:.1f}" y="{20 + (height - 24) - h:.1f}"'
+                f'<text x="{x + bw / 2:.1f}" y="{top + plot_h - h - 4:.1f}"'
                 f' font-size="9" fill="#333" text-anchor="middle">'
                 f'{v:.0f}{unit}</text>')
         step = max(1, n // 14)
         if i % step == 0:
+            lx, ly = x + bw / 2, height + 14
             parts.append(
-                f'<text x="{x + bw / 2:.1f}" y="{height + 34}" '
-                f'font-size="9" fill="#666" text-anchor="middle" '
-                f'transform="rotate(-40 {x + bw / 2:.1f} {height + 34})">'
+                f'<text x="{lx:.1f}" y="{ly}" '
+                f'font-size="9" fill="#666" text-anchor="end" '
+                f'transform="rotate(-40 {lx:.1f} {ly})">'
                 f'{html.escape(str(label))}</text>')
+    # baseline
+    parts.append(f'<line x1="0" y1="{top + plot_h}" x2="{width}" '
+                 f'y2="{top + plot_h}" stroke="#bbb" stroke-width="1"/>')
     parts.append("</svg>")
-    return "".join(parts)
+    return _figure(title, "".join(parts)) if title else "".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# plain-language summary
+# ---------------------------------------------------------------------------
+
+MIN_IMPULSIVITY_PENALTY = 3.0  # ProPG: 'just perceptible' barking
+
+
+def summarise(d: dict) -> dict:
+    """Plain-language conclusion for non-specialist readers, derived from
+    the ProPG criteria. Levels: strong / likely / present / minimal.
+    Deliberately explanatory, not evidential."""
+    reasons: list[str] = []
+    caveats: list[str] = []
+    score = 0
+
+    def period_name(p):
+        return {"day": "daytime", "evening": "evening",
+                "night": "night-time"}[p]
+
+    for p, v in d["periods"].items():
+        target = v["target"]
+        # exceedance including the minimum defensible impulsivity penalty
+        if v["exceedance"] is not None:
+            adj = v["exceedance"] + MIN_IMPULSIVITY_PENALTY
+            if adj > target + 5:
+                score = max(score, 3)
+                reasons.append(
+                    f"During the {period_name(p)}, kennel barking exceeded "
+                    f"the background sound level by well over the guidance "
+                    f"target (by about {adj - target:.0f} dB more than the "
+                    f"level at which the guidance says a significant impact "
+                    f"is unlikely), even before stronger character "
+                    f"penalties are considered.")
+            elif adj > target:
+                score = max(score, 2)
+                reasons.append(
+                    f"During the {period_name(p)}, kennel barking exceeded "
+                    f"the background sound level by more than the guidance "
+                    f"target once the minimum allowance for the intrusive "
+                    f"character of barking is included.")
+        ot = v["on_time_min_per_hr"]
+        if ot is not None:
+            if ot >= 10:
+                score = max(score, 3)
+                reasons.append(
+                    f"Dogs were audibly barking for about {ot:.0f} minutes "
+                    f"in every hour of the {period_name(p)} on average — at "
+                    f"or above the 10 minutes/hour the guidance uses as its "
+                    f"assessment assumption for a working kennels.")
+            elif ot >= 5:
+                score = max(score, 2)
+                reasons.append(
+                    f"Dogs were audibly barking for about {ot:.0f} minutes "
+                    f"per hour of the {period_name(p)} on average.")
+
+    # night-time awakenings (WHO-based)
+    ndays = max(1, len(d["daily"]))
+    nights_55 = sum(1 for s in d["daily"].values() if s["night_55"] > 0)
+    total_55 = sum(s["night_55"] for s in d["daily"].values())
+    if nights_55:
+        frac = nights_55 / ndays
+        msg = (f"Barking loud enough to risk waking residents with a "
+               f"window open (55 dB or more outside) occurred at night on "
+               f"{nights_55} of {ndays} days"
+               + (f", {total_55 / nights_55:.1f} times per affected night "
+                  f"on average" if total_55 else "") + ".")
+        if frac >= 0.5 or total_55 / ndays >= 3:
+            score = max(score, 3)
+        else:
+            score = max(score, 2)
+        reasons.append(msg)
+
+    night_diary = [x for x in d["diary"]
+                   if x["matched_events"] and period_of(x["ts_utc"]) == "night"]
+    if night_diary:
+        reasons.append(
+            f"On {len(night_diary)} occasion(s) residents recorded being "
+            f"disturbed at night at times when the equipment independently "
+            f"measured loud barking.")
+
+    if score == 0 and d["barks_total"] > 0:
+        score = 1
+        reasons.append(
+            "Kennel barking was detected but remained below the levels and "
+            "durations at which the guidance indicates a significant "
+            "impact is likely.")
+    if d["barks_total"] == 0:
+        reasons.append("No significant kennel barking was detected in this "
+                       "period.")
+
+    # caveats
+    span_days = (d["t_to"] - d["t_from"]) / 86400
+    if span_days < 7:
+        caveats.append(f"This covers only {span_days:.1f} days; the "
+                       "guidance expects surveys to span the operating "
+                       "pattern including weekends.")
+    if d["intervals_total"] and \
+            d["intervals_valid"] / d["intervals_total"] < 0.5:
+        caveats.append("Less than half of the measurement intervals were "
+                       "usable (weather or coverage), so levels are less "
+                       "certain.")
+    if d["bark_basis_counts"]["unclassified"]:
+        caveats.append(f"{d['bark_basis_counts']['unclassified']} events "
+                       "have not yet been verified as kennel barking.")
+
+    level = ["minimal", "present", "likely", "strong"][score]
+    headline = {
+        "strong": "The measurements strongly indicate a noise problem "
+                  "from the kennels.",
+        "likely": "The measurements indicate a likely noise problem from "
+                  "the kennels.",
+        "present": "Kennel noise is measurable at this property but, in "
+                   "this period, sat below the guidance criteria for a "
+                   "significant impact.",
+        "minimal": "No significant kennel noise was measured in this "
+                   "period.",
+    }[level]
+    return {"level": level, "headline": headline, "reasons": reasons,
+            "caveats": caveats}
+
+
+def _heat_color(minutes: float, saturate: float = 10.0) -> str:
+    """White -> amber -> red, saturating at the ProPG 10 min/hour."""
+    if minutes <= 0:
+        return "#f4f6f8"
+    a = min(1.0, minutes / saturate)
+    # blend from light amber to deep red
+    r = 255
+    g = int(224 - 154 * a)
+    b = int(178 - 148 * a)
+    return f"rgb({r},{g},{b})"
+
+
+def _svg_heatmap(daily: dict, cell=24, saturate=10.0) -> str:
+    """Day (rows) x hour (cols) heat-map of barking on-time (minutes)."""
+    dates = sorted(daily.keys())
+    if not dates:
+        return ""
+    left, top = 74, 16
+    w = left + 24 * cell + 10
+    h = top + len(dates) * cell + 34
+    parts = [f'<svg viewBox="0 0 {w} {h}" '
+             f'xmlns="http://www.w3.org/2000/svg" role="img" '
+             f'preserveAspectRatio="xMidYMid meet">']
+    for hh in range(24):
+        parts.append(f'<text x="{left + hh * cell + cell / 2:.0f}" '
+                     f'y="{top - 5}" font-size="9" fill="#666" '
+                     f'text-anchor="middle">{hh:02d}</text>')
+    for i, date in enumerate(dates):
+        y = top + i * cell
+        parts.append(f'<text x="{left - 6}" y="{y + cell / 2 + 3:.0f}" '
+                     f'font-size="9" fill="#666" text-anchor="end">'
+                     f'{html.escape(date)}</text>')
+        hours = daily[date]["on_time_by_hour"]
+        for hh in range(24):
+            mins = hours[hh] / 60.0
+            parts.append(
+                f'<rect x="{left + hh * cell}" y="{y}" '
+                f'width="{cell - 1}" height="{cell - 1}" '
+                f'fill="{_heat_color(mins, saturate)}">'
+                f'<title>{html.escape(date)} {hh:02d}:00 — '
+                f'{mins:.1f} min</title></rect>')
+            if mins >= 0.95:
+                shade = "#7a2a1a" if mins < saturate * 0.7 else "#fff"
+                parts.append(
+                    f'<text x="{left + hh * cell + (cell - 1) / 2:.0f}" '
+                    f'y="{y + cell / 2 + 3:.0f}" font-size="8" '
+                    f'fill="{shade}" text-anchor="middle">'
+                    f'{mins:.0f}</text>')
+    # legend
+    ly = top + len(dates) * cell + 12
+    parts.append(f'<text x="{left}" y="{ly + 9}" font-size="9" '
+                 f'fill="#666">0</text>')
+    for k in range(20):
+        parts.append(
+            f'<rect x="{left + 14 + k * 8}" y="{ly}" width="8" height="12" '
+            f'fill="{_heat_color(saturate * (k + 0.5) / 20, saturate)}"/>')
+    parts.append(f'<text x="{left + 14 + 20 * 8 + 4}" y="{ly + 9}" '
+                 f'font-size="9" fill="#666">≥{saturate:.0f} min/hr '
+                 f'(ProPG indicator)</text>')
+    parts.append("</svg>")
+    return _figure(
+        f"Barking on-time heat-map (minutes per hour; colour saturates "
+        f"at the ProPG indicator of {saturate:.0f})", "".join(parts))
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +517,18 @@ th { background:#eef3f8; }
 td.n, th.n { text-align:right; font-variant-numeric:tabular-nums; }
 .note { background:#fff8e6; border:1px solid #e6d9a8; padding:10px 14px;
         border-radius:4px; font-size:12px; }
+figure.chart { margin:1.6em 0; }
+figure.chart figcaption { font-size:12px; font-weight:600; color:#333;
+        margin-bottom:8px; }
+figure.chart svg { display:block; width:100%; height:auto;
+        max-width:820px; }
+.summary { border-radius:4px; padding:12px 16px; margin:1em 0; }
+.summary h3 { margin:0 0 6px; font-size:15px; }
+.summary p { margin:6px 0; }
+.sum-strong  { background:#fbeae7; border:1px solid #d9a79e; }
+.sum-likely  { background:#fdf3e4; border:1px solid #dbc08e; }
+.sum-present { background:#eef3f8; border:1px solid #a9c2da; }
+.sum-minimal { background:#ecf5ee; border:1px solid #a4c9ae; }
 .small { color:#555; font-size:11px; }
 .exceed { color:#a33; font-weight:600; }
 .ok { color:#2a7a45; }
@@ -344,6 +555,23 @@ def render_html(d: dict) -> str:
       f"Kennels, Cherry Tree Lane, Wheathampstead<br>"
       f"<b>Generated:</b> {_fmt_dt(d['generated_utc'])} · "
       f"Kennel Noise Monitor v{d['version']}</p>")
+
+    # plain-language summary (explanatory, not evidential)
+    s = d.get("summary") or summarise(d)
+    a(f"<div class='summary sum-{s['level']}'>")
+    a("<h3>Summary in plain language</h3>")
+    a(f"<p><b>{html.escape(s['headline'])}</b></p>")
+    a("<p>This section is an aid to reading the technical data that "
+      "follows; it applies the tests set out in the Association of Noise "
+      "Consultants' guidance on noise from dog kennels to the "
+      "measurements in this report. It is an interpretation, not a formal "
+      "assessment: that judgement rests with a qualified assessor or the "
+      "council's Environmental Health officers.</p>")
+    for reason in s["reasons"]:
+        a(f"<p>• {html.escape(reason)}</p>")
+    for c in s["caveats"]:
+        a(f"<p class='small'>Caveat: {html.escape(c)}</p>")
+    a("</div>")
 
     a("<div class='note'><b>Status of this evidence.</b> Measurements were "
       "made with a calibrated measurement microphone and documented "
@@ -434,6 +662,11 @@ def render_html(d: dict) -> str:
                 unit="", color="#b0622c",
                 title="Mean barking on-time by hour of day "
                       "(minutes/hour; ProPG indicator: 10)"))
+    a(_svg_heatmap(d["daily"]))
+    a("<p class='small'>Each cell is one hour of one day; the number shown "
+      "is barking on-time in minutes (shown from 1 minute). Red cells "
+      "meet or approach the ProPG on-time indicator of 10 minutes per "
+      "hour.</p>")
 
     # 3. period assessment
     a("<h2>3. Assessment by period (ANC ProPG framework)</h2>")
