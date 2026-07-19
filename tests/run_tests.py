@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 def main():
     failures = 0
     total = 0
-    for modname in ["tests.test_dsp", "tests.test_pipeline", "tests.test_phase2", "tests.test_phase3", "tests.test_phase4", "tests.test_miccal"]:
+    for modname in ["tests.test_dsp", "tests.test_pipeline", "tests.test_phase2", "tests.test_phase3", "tests.test_phase4", "tests.test_miccal", "tests.test_tune"]:
         mod = importlib.import_module(modname)
         for name, fn in sorted(vars(mod).items()):
             if not (name.startswith("test_") and callable(fn)):

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import logging
 import sys
 import time
@@ -318,6 +319,24 @@ def cmd_weather(args, cfg):
     store.close()
 
 
+def cmd_tune(args, cfg):
+    from .tune import analyse, format_report
+
+    store = get_store(cfg)
+    try:
+        res = analyse(store, days=args.days,
+                      positive_tags=tuple(
+                          t.strip().lower()
+                          for t in args.positive_tags.split(",") if t.strip()))
+    finally:
+        store.close()
+    print(format_report(res))
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump(res, f, indent=2, default=str)
+        print(f"\nfull results written to {args.json}")
+
+
 def cmd_fetch_model(args, cfg):
     from .classify import ClassifierUnavailable, fetch_model
 
@@ -473,6 +492,12 @@ def main(argv=None):
 
     sub.add_parser("fetch-model")
 
+    pt = sub.add_parser("tune")
+    pt.add_argument("--days", type=float, default=30)
+    pt.add_argument("--positive-tags", default="bark,howl",
+                    help="comma-separated tags counted as dog vocalisation")
+    pt.add_argument("--json", help="also write full results to this file")
+
     pcls = sub.add_parser("classify")
     pcls.add_argument("--days", type=float, default=7)
     pcls.add_argument("--threshold", type=float, default=None,
@@ -517,6 +542,7 @@ def main(argv=None):
         "dashboard": cmd_dashboard,
         "classify": cmd_classify,
         "fetch-model": cmd_fetch_model,
+        "tune": cmd_tune,
     }[args.cmd](args, cfg)
 
 
